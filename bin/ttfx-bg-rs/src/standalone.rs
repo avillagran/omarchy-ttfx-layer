@@ -333,6 +333,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let pointer_tracker = pointer.as_ref().map(|p|
         crate::interactive_matrix::track_global(p.clone(), layer_stop.clone(), opts.output.as_deref(), opts.interactive_eye)
     ).transpose()?;
+    // Event Horizon traces its disk on the GPU once the layer compiled the
+    // shader; every other scene ignores the link.
+    let horizon = opts.neon_scene.is_some().then(crate::horizon_gpu::HorizonLink::new);
     let spec = wl_layer::LayerSpec {
         output: opts.output.clone(),
         namespace: opts.namespace.clone(),
@@ -343,6 +346,7 @@ pub fn run(args: &[String]) -> Result<()> {
         cell_px,
         opaque: true,
         show_fps: false,
+        horizon: horizon.clone(),
     };
     let layer = {
         let (snapshot, generation, stop, wakeup) =
@@ -393,10 +397,16 @@ pub fn run(args: &[String]) -> Result<()> {
             }
             let (cfg, effect, snapshot, generation, stop, wakeup) =
                 (cfg.clone(), effect.clone(), snapshot.clone(), generation.clone(), producer_stop.clone(), wakeup.clone());
+            let horizon = horizon.clone();
             thread::Builder::new().name(format!("ttfx-gpu-{effect}")).spawn(move || {
                 if let Some(pointer) = pointer {
                     if scene.is_some() || tunnel {crate::occlusion::set_current(output);}
-                    if let Some(scene)=scene {crate::neon_scenes::run(scene,cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup)}
+                    if let Some(scene)=scene {
+                        crate::horizon_gpu::set_current(horizon);
+                        let result=crate::neon_scenes::run(scene,cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup);
+                        crate::horizon_gpu::set_current(None);
+                        result
+                    }
                     else if tunnel {crate::interactive_tunnel::run(cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup)}
                     else if eye { crate::interactive_eye::run(cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup) }
                     else { crate::interactive_matrix::run(cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup) }

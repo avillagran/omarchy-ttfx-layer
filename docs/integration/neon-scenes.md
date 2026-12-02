@@ -74,6 +74,12 @@ blocks (`░▒▓█`) so relief reads at a glance.
   without a cursor a beat throws a little dust in from the dark). They spiral
   in, heat as they near the hole, rocks stretch along their fall, and each one
   swallowed lights the disk where it lands and flares the photon ring.
+  On the GPU layer the disk, shadow and photon ring are traced by a GLES 3.0 /
+  GL 3.3 core shader instead (one fragment per cell, the same glyphs and
+  colours); the CPU draws only stars, jets, the stream and debris, each cell
+  tagged with its depth so the GPU keeps the exact front/back order. Headless
+  renders, previews and any shader failure keep the CPU trace;
+  `TTFX_BG_HORIZON_CPU=1` forces it. See `docs/performance/wave2.md`.
 - `supernova`: a granulated star that pulses on the bass (music hastens its end),
   collapses, flashes, and throws a filamentary shell with an equatorial ring and
   axial lobes round a pulsar whose beam flashes the nebula. Beats send shock

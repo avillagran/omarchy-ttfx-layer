@@ -500,3 +500,108 @@ fn dense_grids_draw_from_the_fullscreen_triangle_with_identical_pixels(){unsafe{
     }
     assert_pixels_equal(&images[0],&images[1],"dense grid triangle vs reference");
 }}
+
+/// Render `cells` (with the disk `frame`, if any) whole into a fresh RGBA8
+/// target and read it back; also the GPU time of `repeat` more redraws.
+unsafe fn horizon_image(pipeline:&mut GpuPipeline,grid:&mut GpuGrid,cells:&[DirectCell],frame:Option<crate::horizon_gpu::HorizonGpuFrame>,w:i32,h:i32,clip:Option<&[[i32;4]]>,repeat:usize)->(Vec<u8>,f64) {
+    let(mut tex,mut fbo)=(0,0);gl::GenTextures(1,&mut tex);gl::GenFramebuffers(1,&mut fbo);
+    gl::ActiveTexture(gl::TEXTURE0);gl::BindTexture(gl::TEXTURE_2D,tex);
+    gl::TexImage2D(gl::TEXTURE_2D,0,gl::RGBA8 as i32,w,h,0,gl::RGBA,gl::UNSIGNED_BYTE,std::ptr::null());
+    gl::BindFramebuffer(gl::FRAMEBUFFER,fbo);gl::FramebufferTexture2D(gl::FRAMEBUFFER,gl::COLOR_ATTACHMENT0,gl::TEXTURE_2D,tex,0);
+    assert_eq!(gl::CheckFramebufferStatus(gl::FRAMEBUFFER),gl::FRAMEBUFFER_COMPLETE);
+    gl::Viewport(0,0,w,h);gl::ClearColor(1.,0.,1.,1.);gl::Clear(gl::COLOR_BUFFER_BIT);
+    grid.set_size(w,h,1.);grid.want_ramp(frame.is_some());
+    grid.fill(cells).unwrap();let _=grid.damage_tiles();
+    pipeline.set_horizon_frame(frame);
+    pipeline.draw(grid,true,true,clip);
+    assert_eq!(gl::GetError(),gl::NO_ERROR,"GL error drawing the horizon");
+    let mut pixels=vec![0;w as usize*h as usize*4];
+    gl::ReadPixels(0,0,w,h,gl::RGBA,gl::UNSIGNED_BYTE,pixels.as_mut_ptr().cast());
+    let mut ms=0.;
+    if repeat>0 {
+        gl::Finish();let start=std::time::Instant::now();
+        for _ in 0..repeat {pipeline.draw(grid,false,true,clip);}
+        gl::Finish();ms=start.elapsed().as_secs_f64()*1e3/repeat as f64;
+    }
+    gl::BindFramebuffer(gl::FRAMEBUFFER,0);gl::DeleteFramebuffers(1,&fbo);gl::DeleteTextures(1,&tex);
+    (pixels,ms)
+}
+
+/// The Event Horizon disk, shadow, photon ring, hot spots and every particle
+/// as the GLES 3.0 shader traces them on a real GPU, against the CPU trace
+/// through the ordinary cell pipeline.
+#[test]
+#[ignore="Event Horizon GLES3 shader on a real GPU versus the CPU ray trace: fidelity and timings"]
+fn event_horizon_shader_matches_the_cpu_trace(){unsafe{
+    use crate::scenes3d::tests::{busy_horizon,horizon_both_ways,horizon_draw_ms};
+    use crate::interactive_matrix::Sound;
+    let _context=Sandbox::new();
+    for (cols,rows,w,h) in [(240usize,68usize,1920,1088),(936,279,2560,1600)] {
+        let hz=busy_horizon(cols,rows);
+        let sound=Sound{bass:0.4,treble:0.5};
+        let(cpu,gpu,frame)=horizon_both_ways(&hz,cols,rows,&sound,(0.35,-0.2));
+        let mut reference=GpuPipeline::with_profile(true,RenderProfile::Reference).unwrap();
+        let mut a=GpuGrid::with_profile(cols,rows,8.,RenderProfile::Reference);
+        let(want,cpu_gpu_ms)=horizon_image(&mut reference,&mut a,&cpu,None,w,h,None,20);
+        let mut pipeline=GpuPipeline::with_profile(true,RenderProfile::Clipped).unwrap();
+        assert!(pipeline.ensure_horizon(),"the Event Horizon shader compiles and links");
+        let mut b=GpuGrid::with_profile(cols,rows,8.,RenderProfile::Clipped);
+        let(got,gpu_ms)=horizon_image(&mut pipeline,&mut b,&gpu,Some(frame),w,h,None,20);
+        let traced=pipeline.last_horizon_cells();
+        assert!(b.ramp_slots().is_some_and(|s|s.iter().all(|s|*s>0)),"ramp glyphs seeded");
+        // Cell k spans pixels [floor(k*w/cols), floor((k+1)*w/cols)); GL rows are bottom-up.
+        let cell_of=|px:usize,py:usize|((px*cols)/w as usize,(((h as usize-1-py))*rows)/h as usize);
+        let [x0,y0,x1,y1]=frame.disk_bounds;
+        let inside=|c:(usize,usize)|c.0 as i32>=x0&&c.0 as i32<=x1&&c.1 as i32>=y0&&c.1 as i32<=y1;
+        let(mut same,mut total,mut sq,mut outside_diff,mut bright,mut cells_diff)=(0usize,0usize,0f64,0usize,0usize,std::collections::HashSet::new());
+        for py in 0..h as usize { for px in 0..w as usize {
+            let i=(py*w as usize+px)*4;let c=cell_of(px,py);
+            let(p,q)=(&want[i..i+3],&got[i..i+3]);
+            if !inside(c) {if p!=q {outside_diff+=1;} continue;}
+            total+=1;if p==q {same+=1;} else {cells_diff.insert(c);}
+            for k in 0..3 {let d=p[k] as f64-q[k] as f64;sq+=d*d;}
+            if q[0] as u32+q[1] as u32>300 {bright+=1;}
+        }}
+        let mse=sq/(total*3).max(1) as f64;let psnr=if mse==0.{f64::INFINITY}else{10.*(255f64*255./mse).log10()};
+        let traced_cells=((x1-x0+1)*(y1-y0+1)) as usize;
+        // The hole: the centre cells are the shadow on both routes.
+        let v=[0usize,1,2].map(|k|-frame.cam_pos[0]*[frame.cam_right,frame.cam_up,frame.cam_fwd][k][0]-frame.cam_pos[1]*[frame.cam_right,frame.cam_up,frame.cam_fwd][k][1]-frame.cam_pos[2]*[frame.cam_right,frame.cam_up,frame.cam_fwd][k][2]);
+        let(hx,hy)=(frame.cam_cx+v[0]/v[2]*frame.cam_f*frame.aspect,frame.cam_cy-v[1]/v[2]*frame.cam_f);
+        let mut dark=0;
+        for (dx,dy) in [(0i32,0i32),(-1,0),(1,0),(0,-1),(0,1)] {
+            let(cx,cy)=((hx as i32+dx) as usize,(hy as i32+dy) as usize);
+            let px=((cx as f64+0.5)*w as f64/cols as f64) as usize;let py=h as usize-1-((cy as f64+0.5)*h as f64/rows as f64) as usize;
+            let i=(py*w as usize+px)*4;
+            if got[i..i+3]==[0,0,0] && want[i..i+3]==[0,0,0] {dark+=1;}
+        }
+        let(cpu_ms,route_ms)=horizon_draw_ms(&hz,cols,rows,&sound,30);
+        eprintln!("HORIZON_GPU {cols}x{rows} {w}x{h}: traced={traced} cells (rect {traced_cells}), identical pixels in disk rect {:.3}%, PSNR {psnr:.1} dB, cells differing {} of {traced_cells} ({:.2}%), bright px {bright}, outside-rect diffs {outside_diff}, shadow centre {dark}/5",
+            100.*same as f64/total as f64,cells_diff.len(),100.*cells_diff.len() as f64/traced_cells as f64);
+        eprintln!("HORIZON_TIMING {cols}x{rows}: CPU Horizon::draw {cpu_ms:.3} ms, GPU-route CPU draw {route_ms:.3} ms ({:.1}x less); GPU frame: cells-only {cpu_gpu_ms:.3} ms, horizon two-pass {gpu_ms:.3} ms",cpu_ms/route_ms.max(1e-6));
+        assert_eq!(outside_diff,0,"outside the disk rectangle both routes draw the same sparse cells");
+        assert_eq!(dark,5,"a dark shadow at the centre");
+        assert!(bright>1000,"a bright disk");
+        assert!(traced>0 && traced as usize<=traced_cells);
+        assert!(psnr>30.,"visually close: PSNR {psnr:.1} dB");
+        assert!(cells_diff.len()*100<traced_cells*2,"under 2% of disk cells differ: {}",cells_diff.len());
+        // A clipped redraw traces only what it shows and leaves the rest alone.
+        let mut c=GpuGrid::with_profile(cols,rows,8.,RenderProfile::Clipped);
+        let clip=[[0,0,w/3,h]];
+        let(part,_)=horizon_image(&mut pipeline,&mut c,&gpu,Some(frame),w,h,Some(&clip),0);
+        assert!(pipeline.last_horizon_cells()<traced,"the clip limits pass 1");
+        for py in 0..h as usize { for px in 0..w as usize {
+            let i=(py*w as usize+px)*4;
+            if px<(w/3) as usize {assert_eq!(part[i..i+4],got[i..i+4],"clipped pixel {px},{py}");}
+            else {assert_eq!(part[i..i+4],[255,0,255,255],"pixel {px},{py} outside the clip untouched");}
+        }}
+    }
+    // A shader that fails to compile leaves the CPU trace in charge, cleanly.
+    FORCE_HORIZON_SHADER_FAILURE.with(|f|f.set(true));
+    let mut broken=GpuPipeline::with_profile(true,RenderProfile::Reference).unwrap();
+    assert!(!broken.ensure_horizon()&&!broken.horizon_ready());
+    FORCE_HORIZON_SHADER_FAILURE.with(|f|f.set(false));
+    let mut g=GpuGrid::with_profile(40,20,8.,RenderProfile::Reference);
+    let frame=crate::horizon_gpu::HorizonGpuFrame{cols:40,rows:20,disk_bounds:[2,2,30,15],..Default::default()};
+    let _=horizon_image(&mut broken,&mut g,&[],Some(frame),400,200,None,0);
+    assert_eq!(broken.last_horizon_cells(),0);
+}}

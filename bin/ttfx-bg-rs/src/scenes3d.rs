@@ -1076,16 +1076,52 @@ impl Horizon {
             }
         }
     }
+    /// The scene; the disk is ray traced here on the CPU unless a layer runs
+    /// the Event Horizon shader for this thread (`horizon_gpu::gpu_active`).
     fn draw(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
-        self.draw_with::<false>(cv, sound, gaze);
+        self.draw_with::<false>(cv, sound, gaze, crate::horizon_gpu::gpu_active());
+    }
+    /// The scene less its disk, shadow and ring, which the GPU traces from
+    /// the frame this stages; every sparse cell carries its depth.
+    #[cfg(test)]
+    fn draw_gpu(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with::<false>(cv, sound, gaze, true);
     }
     /// The draw as it was before the per-row rays, the temperature table and
     /// the visible spans: the oracle the optimised one is held to.
     #[cfg(test)]
     fn draw_reference(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
-        self.draw_with::<true>(cv, sound, gaze);
+        self.draw_with::<true>(cv, sound, gaze, false);
     }
-    fn draw_with<const REFERENCE: bool>(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+    /// What the disk trace reads, for the GPU: the camera, glow, hot spots
+    /// and the traced rectangle `x0..=x1` by `y0..=y1`.
+    fn gpu_frame(&self, cam: &Cam, cols: usize, rows: usize, sound: &Sound, (x0, x1): (usize, usize), (y0, y1): (usize, usize), hd: f32) -> crate::horizon_gpu::HorizonGpuFrame {
+        let mut spots = [[0.; 4]; crate::horizon_gpu::MAX_SPOTS];
+        for (slot, s) in spots.iter_mut().zip(&self.spots) {
+            *slot = [s.r, s.a, s.heat, 0.];
+        }
+        crate::horizon_gpu::HorizonGpuFrame {
+            cols: cols as u32,
+            rows: rows as u32,
+            cam_pos: cam.pos,
+            cam_right: cam.right,
+            cam_up: cam.up,
+            cam_fwd: cam.fwd,
+            cam_f: cam.f,
+            cam_cx: cam.cx,
+            cam_cy: cam.cy,
+            aspect: cam.aspect,
+            hd,
+            time: self.time,
+            glow: 0.8 + self.glow * 0.6 + self.gulp * 0.25,
+            treble: sound.treble,
+            gulp: self.gulp,
+            disk_bounds: [x0 as i32, y0 as i32, x1 as i32, y1 as i32],
+            spot_count: self.spots.len().min(crate::horizon_gpu::MAX_SPOTS) as u32,
+            spots,
+        }
+    }
+    fn draw_with<const REFERENCE: bool>(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32), gpu: bool) {
         // Nearly edge on, so the far side of the disk rises over the shadow;
         // the cursor only adds a touch of parallax, so the camera neither
         // swings round with every move nor falls flat into the plane.
@@ -1149,7 +1185,12 @@ impl Horizon {
         }
         let (x0, x1) = (x0.max(0.) as usize, (x1.max(0.) as usize).min(cv.cols - 1));
         let (y0, y1) = (y0.max(0.) as usize, (y1.max(0.) as usize).min(cv.rows - 1));
-        self.disk::<REFERENCE>(cv, sound, (x0, x1), (y0, y1), hd);
+        if gpu && !REFERENCE {
+            crate::horizon_gpu::stage(self.gpu_frame(&cam, cv.cols, cv.rows, sound, (x0, x1), (y0, y1), hd));
+            cv.r.export_depth();
+        } else {
+            self.disk::<REFERENCE>(cv, sound, (x0, x1), (y0, y1), hd);
+        }
         let put = |cv: &mut Canvas, p: V, l: f32, color: Color, ch: char| {
             let v = cam.view(p);
             let Some((sx, sy, z)) = cam.screen(v) else { return };
@@ -2643,7 +2684,7 @@ impl Deep {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn frame(scene: &Deep, cols: usize, rows: usize) -> Vec<crate::asm_direct_bridge::DirectCell> {
@@ -2748,6 +2789,180 @@ mod tests {
             assert!(!h.spots.is_empty());
         }
         h
+    }
+
+    /// A hole with everything in flight: hot spots, jets, a torn star and
+    /// rocks thrown in at the cursor (the cursor aim comes from a draw).
+    pub(crate) fn busy_horizon(cols: usize, rows: usize) -> Horizon {
+        let mut h = Horizon::new();
+        h.rng = Rng(777);
+        h.time = 812.25;
+        h.drift = 0.4;
+        h.meal = 0.;
+        let loud = Sound { bass: 0.8, treble: 0.5 };
+        let quiet = Sound { bass: 0.05, treble: 0.1 };
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        for i in 0..420 {
+            if i % 10 == 0 {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                h.draw_with::<false>(&mut Canvas { r: &mut r, cols, rows, cam }, &loud, (0.35, -0.2), false);
+                r.recycle(&mut out);
+            }
+            h.step(1. / 60., if i % 9 < 4 { &loud } else { &quiet }, Some((0.35, -0.2)));
+        }
+        h
+    }
+
+    /// The frame of `h` traced on the CPU, and the same frame as the GPU
+    /// route hands it over: sparse cells with depths and the staged disk.
+    pub(crate) fn horizon_both_ways(h: &Horizon, cols: usize, rows: usize, sound: &Sound, gaze: (f32, f32)) -> (Vec<crate::asm_direct_bridge::DirectCell>, Vec<crate::asm_direct_bridge::DirectCell>, crate::horizon_gpu::HorizonGpuFrame) {
+        let mut r = Raster::new(cols, rows);
+        let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+        let (mut cpu, mut gpu) = (vec![], vec![]);
+        h.draw_with::<false>(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze, false);
+        r.recycle_visible(&mut cpu);
+        assert!(crate::horizon_gpu::take_staged().is_none(), "the CPU draw stages nothing");
+        h.draw_gpu(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze);
+        r.recycle_visible(&mut gpu);
+        let frame = crate::horizon_gpu::take_staged().expect("the GPU draw stages its disk");
+        (cpu, gpu, frame)
+    }
+
+    /// Times `h`'s CPU draw and its GPU-route draw (no disk trace), in ms.
+    pub(crate) fn horizon_draw_ms(h: &Horizon, cols: usize, rows: usize, sound: &Sound, frames: usize) -> (f64, f64) {
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        let mut time = |gpu: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                h.draw_with::<false>(&mut Canvas { r: &mut r, cols, rows, cam }, sound, (0.35, -0.2), gpu);
+                r.recycle_visible(&mut out);
+                crate::horizon_gpu::take_staged();
+            }
+            start.elapsed().as_secs_f64() * 1e3 / frames as f64
+        };
+        let _ = (time(false), time(true));
+        (time(false), time(true))
+    }
+
+    #[test]
+    fn the_gpu_route_hands_over_every_sparse_cell_with_its_depth_and_the_disk_it_skipped() {
+        for (cols, rows, gaze) in [(240, 68, (0.35, -0.2)), (311, 97, (-0.5, 0.3)), (936, 279, (0.2, -0.1))] {
+            let h = busy_horizon(cols, rows);
+            assert!(!h.spots.is_empty() && !h.jets.is_empty() && !h.debris.is_empty(), "{} spots {} jets {} rocks", h.spots.len(), h.jets.len(), h.debris.len());
+            let sound = Sound { bass: 0.4, treble: 0.5 };
+            let (cpu, gpu, frame) = horizon_both_ways(&h, cols, rows, &sound, gaze);
+            assert!(frame.has_disk() && frame.spot_count as usize == h.spots.len().min(14));
+            assert_eq!((frame.cols, frame.rows), (cols as u32, rows as u32));
+            // The disk the GPU traces, with its depths, from the CPU trace alone.
+            let mut disk = Raster::new(cols, rows);
+            let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+            let mut cv = Canvas { r: &mut disk, cols, rows, cam };
+            h.draw_with::<false>(&mut cv, &sound, gaze, true);
+            crate::horizon_gpu::take_staged();
+            // The draw left its camera on the canvas.
+            assert_eq!((cv.cam.pos, cv.cam.f), (frame.cam_pos, frame.cam_f));
+            let mut scratch = vec![];
+            cv.r.recycle(&mut scratch);
+            let [x0, y0, x1, y1] = frame.disk_bounds;
+            cv.r.export_depth();
+            h.disk::<false>(&mut cv, &sound, (x0 as usize, x1 as usize), (y0 as usize, y1 as usize), frame.hd);
+            let mut traced = vec![];
+            cv.r.recycle(&mut traced);
+            let depth = |c: &crate::asm_direct_bridge::DirectCell| crate::horizon_gpu::depth_bytes(c.attrs).map_or(f32::INFINITY, crate::horizon_gpu::decode_depth);
+            let mut grid: std::collections::HashMap<(usize, usize), crate::asm_direct_bridge::DirectCell> = gpu.iter().map(|c| ((c.x, c.y), c.clone())).collect();
+            for d in &traced {
+                assert!(d.x as i32 >= x0 && d.x as i32 <= x1 && d.y as i32 >= y0 && d.y as i32 <= y1);
+                let near = grid.get(&(d.x, d.y)).is_none_or(|p| depth(d) <= depth(p));
+                if near {
+                    grid.insert((d.x, d.y), d.clone());
+                }
+            }
+            let strip = |c: &crate::asm_direct_bridge::DirectCell| (c.x, c.y, c.ch, c.color);
+            let mut composed: Vec<_> = grid.values().filter(|c| !(c.ch == ' ' && c.color == (0, 0, 0))).map(strip).collect();
+            let mut want: Vec<_> = cpu.iter().map(strip).collect();
+            composed.sort_unstable_by_key(|c| (c.1, c.0));
+            want.sort_unstable_by_key(|c| (c.1, c.0));
+            let differ = want.iter().filter(|c| composed.binary_search_by_key(&(c.1, c.0), |o| (o.1, o.0)).map_or(true, |i| composed[i] != **c)).count()
+                + composed.len().abs_diff(want.len());
+            // Depths are kept to a thousandth of a unit: a near tie may break
+            // the other way, nothing more.
+            assert!(differ * 2000 <= want.len().max(1), "{cols}x{rows}: {differ} of {} cells differ", want.len());
+            assert!(gpu.len() < cpu.len(), "the disk left the CPU frame");
+            assert!(gpu.iter().any(|c| c.attrs & crate::horizon_gpu::ATTR_DEPTH != 0), "particles carry depth");
+            assert!(gpu.iter().all(|c| c.attrs & 0xffff_ffff == 1));
+            assert!(cpu.iter().all(|c| c.attrs == 1), "the CPU route is unchanged");
+        }
+    }
+
+    #[test]
+    fn without_a_layer_the_horizon_traces_on_the_cpu() {
+        let h = horizon_with_spots(true);
+        let (cols, rows) = (240, 68);
+        let sound = Sound { bass: 0.3, treble: 0.6 };
+        let draw = || {
+            let mut r = Raster::new(cols, rows);
+            let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+            h.draw(&mut Canvas { r: &mut r, cols, rows, cam }, &sound, (0.2, -0.1));
+            let mut out = vec![];
+            r.recycle_visible(&mut out);
+            out
+        };
+        let cpu = draw();
+        assert!(crate::horizon_gpu::take_staged().is_none());
+        crate::horizon_gpu::set_test_active(true);
+        let gpu = draw();
+        crate::horizon_gpu::set_test_active(false);
+        assert!(crate::horizon_gpu::take_staged().is_some());
+        assert!(gpu.len() < cpu.len());
+        assert_eq!(draw(), cpu);
+    }
+
+    #[test]
+    #[ignore = "manual cost report: CPU ray trace versus the GPU route's CPU share"]
+    fn horizon_gpu_route_cpu_cost() {
+        use crate::gpu_grid::GpuGrid;
+        use crate::render_profile::RenderProfile;
+        for (cols, rows) in [(240, 68), (936, 279)] {
+            let mut h = busy_horizon(cols, rows);
+            let sound = Sound { bass: 0.4, treble: 0.5 };
+            let (cpu, gpu) = horizon_draw_ms(&h, cols, rows, &sound, 60);
+            eprintln!("HORIZON_CPU_SHARE {cols}x{rows} cpu_trace={cpu:.3}ms gpu_route={gpu:.3}ms ({:.1}x less)", cpu / gpu.max(1e-6));
+            // The whole CPU frame: scene draw, then the layer's fill and damage.
+            let mut grids = [GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped), GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped)];
+            grids[1].want_ramp(true);
+            for g in &mut grids { g.set_size(cols as i32 * 4, rows as i32 * 8, 1.); }
+            let mut r = Raster::new(cols, rows);
+            let mut out = vec![];
+            let mut cost = [[0f64; 3]; 2];
+            let mut count = [0usize; 2];
+            let frames = 120;
+            for i in 0..frames + 10 {
+                h.step(1. / 60., &sound, Some((0.35, -0.2)));
+                for (k, gpu) in [false, true].into_iter().enumerate() {
+                    let t0 = std::time::Instant::now();
+                    let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                    h.draw_with::<false>(&mut Canvas { r: &mut r, cols, rows, cam }, &sound, (0.35, -0.2), gpu);
+                    r.recycle_visible(&mut out);
+                    crate::horizon_gpu::take_staged();
+                    let t1 = std::time::Instant::now();
+                    grids[k].fill(&out).unwrap();
+                    let t2 = std::time::Instant::now();
+                    std::hint::black_box(grids[k].damage_tiles());
+                    let t3 = std::time::Instant::now();
+                    if i >= 10 {
+                        for (c, d) in cost[k].iter_mut().zip([t1 - t0, t2 - t1, t3 - t2]) { *c += d.as_secs_f64() * 1e3; }
+                        count[k] += out.len();
+                    }
+                }
+            }
+            for (k, name) in ["cpu-trace", "gpu-route"].into_iter().enumerate() {
+                let c = cost[k].map(|v| v / frames as f64);
+                eprintln!("HORIZON_FRAME {cols}x{rows} {name}: cells={} draw={:.3}ms fill={:.3}ms damage={:.3}ms total={:.3}ms", count[k] / frames, c[0], c[1], c[2], c.iter().sum::<f64>());
+            }
+        }
     }
 
     #[test]

@@ -32,6 +32,7 @@ mod scenes3d;
 mod standalone_config;
 mod frame_wakeup;
 mod gpu_grid;
+mod horizon_gpu;
 mod render_profile;
 mod glyph_slot_cache;
 mod occlusion;
@@ -1992,6 +1993,7 @@ fn spawn_gpu_wayland_layer_for_monitor(
         cell_px,
         opaque: !cfg.transparent_background,
         show_fps: cfg.show_fps,
+        horizon: None,
     };
     {
         let snapshot = snapshot.clone();

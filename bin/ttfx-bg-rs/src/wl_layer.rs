@@ -355,6 +355,8 @@ pub struct LayerSpec {
     pub cell_px: f64,
     pub opaque: bool,
     pub show_fps: bool,
+    /// The producer's Event Horizon link: its disk is traced here on the GPU.
+    pub horizon: Option<Arc<crate::horizon_gpu::HorizonLink>>,
 }
 
 /// Below this height in logical pixels a cell cannot carry a legible character.
@@ -516,6 +518,9 @@ pub fn run(
     let mut show_fps = spec.show_fps;
     let mut counter_checked = std::time::Instant::now();
     let mut frame: Vec<DirectCell> = Vec::new();
+    // The Event Horizon disk of the frame consumed, and of the frame drawn.
+    let mut horizon: Option<crate::horizon_gpu::HorizonGpuFrame> = None;
+    let mut horizon_drawn: Option<crate::horizon_gpu::HorizonGpuFrame> = None;
     // Damage of recent frames, newest first; None = the whole surface.
     const AGE_HISTORY: usize = 4;
     let mut history: std::collections::VecDeque<Option<Vec<bool>>> = std::collections::VecDeque::new();
@@ -559,7 +564,15 @@ pub fn run(
 
                 if (!defer_consume || !state.frame_pending) && generation.load(Ordering::Acquire) != consumed.get() {
                     let tc = std::time::Instant::now();
-                    let update = frame_handoff::consume_latest(&snapshot, &generation, &consumed, &mut visible, false);
+                    let mut incoming = None;
+                    let update = frame_handoff::consume_latest_with(&snapshot, &generation, &consumed, &mut visible, false, || {
+                        incoming = spec.horizon.as_ref().and_then(|link| link.take_published());
+                    });
+                    if update.new_frame && incoming != horizon {
+                        // The disk moved even if no sparse cell did.
+                        horizon = incoming;
+                        dirty = true;
+                    }
                     if let Some(s) = stats.as_mut() {
                         s.consume_us += tc.elapsed().as_micros();
                     }
@@ -582,6 +595,15 @@ pub fn run(
                             fps_meter = (std::time::Instant::now(), 0);
                             dirty = true;
                         }
+                    }
+                }
+
+                // The producer wants the Event Horizon shader: compile it once,
+                // and let its frames skip the CPU trace only if that worked.
+                if let (Some(link), Some(pipeline)) = (spec.horizon.as_ref(), pipeline.as_mut()) {
+                    if link.wanted() && !link.active() && !link.failed() && !crate::horizon_gpu::cpu_forced() {
+                        let ok = unsafe { pipeline.ensure_horizon() };
+                        link.set_compiled(ok);
                     }
                 }
 
@@ -620,11 +642,22 @@ pub fn run(
                             &visible
                         };
                         let t0 = std::time::Instant::now();
+                        // The shader names the ramp glyphs by atlas slot.
+                        grid.want_ramp(horizon.is_some());
                         if let Err(error) = grid.fill(cells) {
                             eprintln!("wayland layer: {error:?}");
                         }
                         let t1 = std::time::Instant::now();
-                        let tiles = grid.damage_tiles();
+                        let mut tiles = grid.damage_tiles();
+                        // A disk frame moves every cell of its rectangle, and
+                        // the rectangle it leaves must be repainted too.
+                        if horizon != horizon_drawn {
+                            if let Some(t) = tiles.as_mut() {
+                                for f in [horizon, horizon_drawn].iter().flatten().filter(|f| f.has_disk()) {
+                                    grid.damage_cells(t, f.disk_bounds);
+                                }
+                            }
+                        }
                         let damage = tiles.as_ref().map(|t| grid.tiles_to_rects(t));
                         let t2 = std::time::Instant::now();
                         let reveal = cull.reveal;
@@ -704,9 +737,17 @@ pub fn run(
                                 let clip = if reveal { None } else { clip };
                                 // Only what opaque windows leave on show.
                                 let clip = restrict(clip, shown.as_deref());
+                                // Cell rows under opaque windows are not uploaded;
+                                // they are sent once they show again.
+                                if reveal && grid.has_stale_rows() {
+                                    grid.mark_upload_full();
+                                }
+                                grid.set_upload_row_limit(if reveal { None } else { shown.as_deref().and_then(|s| grid.rows_covering(s)) });
+                                pipeline.set_horizon_frame(horizon);
                                 if bench_draw && clip.as_ref().is_none_or(|rects| !rects.is_empty()) {
                                     pipeline.draw(&mut grid, true, spec.opaque, clip.as_deref());
                                 }
+                                horizon_drawn = horizon;
                                 let t3 = std::time::Instant::now();
                                 let clip_rects = clip.as_ref().map_or(1, Vec::len);
                                 // After a reveal the other back buffers are stale
@@ -736,6 +777,7 @@ pub fn run(
                                         "cell_upload_bytes":if bench_draw {Some(pipeline.last_cell_upload_bytes())}else{None},
                                         "draw_work":if bench_draw && !pipeline.clipped_cells() {Some(pipeline.last_draw_work())}else{None},
                                         "draw_totals":if bench_draw {Some(pipeline.last_draw_totals())}else{None},
+                                        "horizon_gpu_cells":pipeline.last_horizon_cells(),
                                         "fill_us":(t1-t0).as_micros() as u64, "damage_us":(t2-t1).as_micros() as u64,
                                         "draw_submit_us":(t3-t2).as_micros() as u64, "swap_us":(t4-t3).as_micros() as u64}));
                                 }
@@ -803,6 +845,8 @@ pub fn run(
         frame_loop()
     };
 
+    // Frames after this layer trace their disk on the CPU again.
+    if let Some(link) = spec.horizon.as_ref() { link.deactivate(); }
     if let Some(pipeline)=pipeline.as_mut(){let events=unsafe{pipeline.finish_timing()};if let Some(p)=state.probe.as_mut(){for e in events{p.record(e);}}}
 
     // Unmap, then destroy, and let the compositor handle each step while this

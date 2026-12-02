@@ -546,6 +546,8 @@ pub(crate) struct Raster {
     /// Cells opaque windows hide (see `occlusion::VisibleMask`): writes to
     /// them are dropped and shaders may skip them. `None` = all visible.
     mask: Option<std::sync::Arc<crate::occlusion::VisibleMask>>,
+    /// The next hand-over tags each cell with its depth (`horizon_gpu`).
+    export_depth: bool,
 }
 impl Raster {
     pub(crate) fn new(cols: usize, rows: usize) -> Self {
@@ -556,7 +558,13 @@ impl Raster {
             marks: vec![Mark::default(); cols * rows],
             drawn: vec![0; (cols * rows).div_ceil(64)],
             mask: None,
+            export_depth: false,
         }
+    }
+    /// Tag the cells of the frame being drawn with their view depth, for a
+    /// GPU stage that depth tests them against what it draws itself.
+    pub(crate) fn export_depth(&mut self) {
+        self.export_depth = true;
     }
     /// Cull the next frames to `mask`'s visible cells; `None`, or a mask for
     /// another grid, draws everything.
@@ -612,12 +620,13 @@ impl Raster {
         // division per cell.
         let cols = self.cols.max(1);
         let (mut y, mut row) = (0usize, 0usize);
+        let depth = std::mem::take(&mut self.export_depth);
         for (word, bits) in self.drawn.iter_mut().enumerate() {
             let mut left = std::mem::take(bits);
             while left != 0 {
                 let i = word * 64 + left.trailing_zeros() as usize;
                 left &= left - 1;
-                self.depth[i] = f32::INFINITY;
+                let z = std::mem::replace(&mut self.depth[i], f32::INFINITY);
                 let Mark { ch, color } = self.marks[i];
                 if skip_blank && ch == ' ' && color == (0, 0, 0) {
                     continue;
@@ -632,7 +641,7 @@ impl Raster {
                     ch,
                     color,
                     background: None,
-                    attrs: 1,
+                    attrs: if depth { 1 | crate::horizon_gpu::depth_attrs(z) } else { 1 },
                 };
                 if PRINT { print = frame_print_cell(print, &cell); }
                 out.push(cell);

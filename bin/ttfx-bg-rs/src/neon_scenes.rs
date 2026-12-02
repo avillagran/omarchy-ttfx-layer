@@ -1578,6 +1578,7 @@ pub fn run(
     let mut last = Instant::now();
     let mut seen = false;
     let mut rest = crate::fps_governor::Rest::new();
+    let link = crate::horizon_gpu::current();
     eprintln!("neon scene: {style:?}, audio reactive");
     while !stop.load(Ordering::Acquire) {
         let begin = Instant::now();
@@ -1594,11 +1595,18 @@ pub fn run(
         // A still frame costs the GPU and the battery nothing if never sent.
         // Fingerprint during hand-over, without reading the cell list again.
         let print = scene.draw_with_print(cols, rows, aspect, &mut cells);
+        // A disk left to the GPU moves even when no sparse cell does.
+        let horizon = crate::horizon_gpu::take_staged();
+        let print = print ^ horizon.map_or(0, |h| h.print().rotate_left(17));
         if print != shown {
             shown = print;
             let mut slot = snapshot.lock().unwrap();
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            // The disk frame goes with these cells, under the same lock.
+            if let Some(link) = &link {
+                link.publish(horizon);
             }
             std::mem::swap(&mut *slot, &mut cells);
             generation.fetch_add(1, Ordering::Release);

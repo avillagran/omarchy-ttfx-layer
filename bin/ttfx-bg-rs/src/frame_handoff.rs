@@ -21,6 +21,20 @@ pub fn consume_latest<T: PartialEq>(
     visible: &mut Vec<T>,
     force_redraw: bool,
 ) -> FrameUpdate {
+    consume_latest_with(snapshot, generation, consumed, visible, force_redraw, || {})
+}
+
+/// `consume_latest`, running `with_frame` under the publication lock when a
+/// new generation is taken: whatever the producer published next to the
+/// cells under that lock is read with exactly those cells.
+pub fn consume_latest_with<T: PartialEq>(
+    snapshot: &Mutex<Vec<T>>,
+    generation: &AtomicU64,
+    consumed: &Cell<u64>,
+    visible: &mut Vec<T>,
+    force_redraw: bool,
+    with_frame: impl FnOnce(),
+) -> FrameUpdate {
     let Ok(mut frame) = snapshot.lock() else {
         return FrameUpdate {
             new_frame: false,
@@ -36,6 +50,7 @@ pub fn consume_latest<T: PartialEq>(
         };
     }
     consumed.set(next);
+    with_frame();
     // A changed last cell is common in row-major animated frames. Detect it
     // before walking an otherwise identical prefix; still compare every cell
     // when this sentinel matches, so interior changes can never be skipped.

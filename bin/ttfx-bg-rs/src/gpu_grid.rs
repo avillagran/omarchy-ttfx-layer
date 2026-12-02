@@ -83,6 +83,31 @@ pub struct GpuGrid {
     /// unknown, so the next upload sends everything.
     unsynced: bool,
     slot_cache: Option<crate::glyph_slot_cache::SlotCache>,
+    /// Whether `bg` (and `prev_bg`) may hold a nonzero byte. Most scenes draw
+    /// no cell backgrounds and fewer than 256 glyphs: their bg plane stays
+    /// zero, so it is neither cleared, compared nor uploaded again.
+    bg_used: bool,
+    prev_bg_used: bool,
+    /// Scratch of `tiles_to_rects`, kept so merging allocates nothing.
+    rect_scratch: std::cell::RefCell<RectScratch>,
+    /// Cell rows `[first, end)` the next draw must keep exact; rows outside
+    /// (hidden under opaque windows) may stay stale until `mark_upload_full`.
+    upload_row_limit: Option<(usize, usize)>,
+    /// Rows of each plane the textures may hold stale, kept back by a limit.
+    stale_rows: [Vec<bool>; 2],
+    stale_any: [bool; 2],
+    /// Keep the ten Event Horizon ramp glyphs in the atlas.
+    ramp_wanted: bool,
+    ramp: Option<[u16; 10]>,
+}
+
+/// Runs of `tiles_to_rects`: (start, end, first_row, last_row).
+#[derive(Default)]
+struct RectScratch {
+    open: Vec<(usize, usize, usize, usize)>,
+    next: Vec<(usize, usize, usize, usize)>,
+    runs: Vec<(usize, usize)>,
+    done: Vec<(usize, usize, usize, usize)>,
 }
 
 
@@ -192,6 +217,14 @@ impl GpuGrid {
             upload_rows: None,
             unsynced: true,
             slot_cache: profile.cached().then(crate::glyph_slot_cache::SlotCache::new),
+            bg_used: false,
+            prev_bg_used: false,
+            rect_scratch: Default::default(),
+            upload_row_limit: None,
+            stale_rows: [vec![false; rows.max(1)], vec![false; rows.max(1)]],
+            stale_any: [false; 2],
+            ramp_wanted: false,
+            ramp: None,
         }
     }
 
@@ -241,6 +274,7 @@ impl GpuGrid {
         if full {
             self.prev_fg.clone_from(&self.fg);
             self.prev_bg.clone_from(&self.bg);
+            self.prev_bg_used = self.bg_used;
             self.prev_written.clone_from(&self.written);
             self.prev_dense = self.dense;
             self.prev_pending = false;
@@ -252,6 +286,8 @@ impl GpuGrid {
             return Some(tiles);
         }
         let mut changed = [NO_ROWS; 2];
+        // Two zero bg planes are equal: only fg can differ.
+        let bg_any = self.bg_used || self.prev_bg_used;
         if self.dense || self.prev_dense {
             // Dense rows compare in contiguous loads. Rows not changed are
             // settled once; changed rows still damage only their changed tiles.
@@ -259,7 +295,7 @@ impl GpuGrid {
             for y in 0..rows {
                 let span = y * row_bytes..(y + 1) * row_bytes;
                 let fg = self.fg[span.clone()] != self.prev_fg[span.clone()];
-                let bg = self.bg[span.clone()] != self.prev_bg[span.clone()];
+                let bg = bg_any && self.bg[span.clone()] != self.prev_bg[span.clone()];
                 if !(fg || bg) { continue; }
                 if fg { changed[0] = join_rows(changed[0], (y, y + 1)); }
                 if bg { changed[1] = join_rows(changed[1], (y, y + 1)); }
@@ -280,7 +316,7 @@ impl GpuGrid {
             for &(cell, tile) in self.written.iter().chain(&self.prev_written) {
                 let (i, tile) = (cell as usize * 4, tile as usize);
                 let fg = word(&self.fg, i) != word(&self.prev_fg, i);
-                let bg = word(&self.bg, i) != word(&self.prev_bg, i);
+                let bg = bg_any && word(&self.bg, i) != word(&self.prev_bg, i);
                 if fg || bg {
                     tiles[tile] = true;
                     let row = cell as usize / cols;
@@ -327,18 +363,29 @@ impl GpuGrid {
     /// Merge tiles into few rectangles: horizontal runs per tile row, then
     /// identical runs on consecutive tile rows become one taller rectangle.
     pub fn tiles_to_rects(&self, tiles: &[bool]) -> Vec<[i32; 4]> {
+        let mut out = Vec::new();
+        self.tiles_to_rects_into(tiles, &mut out);
+        out
+    }
+
+    /// `tiles_to_rects` into `out` (cleared first), allocating nothing once
+    /// the scratch runs have grown to the grid.
+    pub fn tiles_to_rects_into(&self, tiles: &[bool], out: &mut Vec<[i32; 4]>) {
+        out.clear();
         let tx = self.cols.div_ceil(TILE_W);
         let ty = self.rows.div_ceil(TILE_H);
-        // (start, end, first_row, last_row) of runs still growing downward.
-        let mut open: Vec<(usize, usize, usize, usize)> = Vec::new();
-        let mut done = Vec::new();
+        let mut scratch = self.rect_scratch.borrow_mut();
+        let RectScratch { open, next, runs, done } = &mut *scratch;
+        open.clear();
+        done.clear();
         for row in 0..ty {
-            let mut runs = Vec::new();
+            runs.clear();
+            let line = tiles.get(row * tx..((row + 1) * tx).min(tiles.len())).unwrap_or(&[]);
             let mut t = 0;
-            while t < tx {
-                if tiles.get(row * tx + t).copied().unwrap_or(false) {
+            while t < line.len() {
+                if line[t] {
                     let start = t;
-                    while t < tx && tiles[row * tx + t] {
+                    while t < line.len() && line[t] {
                         t += 1;
                     }
                     runs.push((start, t));
@@ -346,8 +393,8 @@ impl GpuGrid {
                     t += 1;
                 }
             }
-            let mut next = Vec::new();
-            for (start, end) in runs {
+            next.clear();
+            for &(start, end) in runs.iter() {
                 if let Some(i) = open.iter().position(|o| o.0 == start && o.1 == end && o.3 + 1 == row) {
                     let mut run = open.swap_remove(i);
                     run.3 = row;
@@ -356,13 +403,133 @@ impl GpuGrid {
                     next.push((start, end, row, row));
                 }
             }
-            done.append(&mut open);
-            open = next;
+            done.append(open);
+            std::mem::swap(open, next);
         }
-        done.append(&mut open);
-        done.into_iter()
-            .map(|(s, e, r0, r1)| self.cell_rect(s * TILE_W, r0 * TILE_H, e * TILE_W, (r1 + 1) * TILE_H))
-            .collect()
+        done.append(open);
+        out.extend(done.iter().map(|&(s, e, r0, r1)| self.cell_rect(s * TILE_W, r0 * TILE_H, e * TILE_W, (r1 + 1) * TILE_H)));
+    }
+
+    /// Damage every tile holding a cell of `[x0, y0, x1, y1]` (inclusive).
+    pub fn damage_cells(&self, tiles: &mut [bool], bounds: [i32; 4]) {
+        let tx = self.cols.div_ceil(TILE_W);
+        let [x0, y0, x1, y1] = bounds;
+        if x1 < 0 || y1 < 0 || x1 < x0 || y1 < y0 {
+            return;
+        }
+        let clamp = |v: i32, n: usize| (v.max(0) as usize).min(n - 1);
+        let (cx0, cx1) = (clamp(x0, self.cols), clamp(x1, self.cols));
+        let (cy0, cy1) = (clamp(y0, self.rows), clamp(y1, self.rows));
+        if x0 as i64 >= self.cols as i64 || y0 as i64 >= self.rows as i64 {
+            return;
+        }
+        for ty in cy0 / TILE_H..=cy1 / TILE_H {
+            for t in cx0 / TILE_W..=cx1 / TILE_W {
+                if let Some(tile) = tiles.get_mut(ty * tx + t) {
+                    *tile = true;
+                }
+            }
+        }
+    }
+
+    /// The cells `[x0, y0, x1, y1)` holding any pixel of `rect` (top-left
+    /// based device pixels), with a cell of slack on each side; `None` when
+    /// the rectangle is empty or the size unknown.
+    pub fn cells_covering(&self, rect: [i32; 4]) -> Option<[usize; 4]> {
+        if self.width <= 0 || self.height <= 0 || rect[2] <= 0 || rect[3] <= 0 {
+            return None;
+        }
+        let span = |at: i32, len: i32, cells: usize, size: i32| {
+            let (n, size) = (cells as i64, size as i64);
+            let lo = (at as i64 * n).div_euclid(size) - 1;
+            let hi = ((at as i64 + len as i64) * n).div_euclid(size) + 2;
+            (lo.clamp(0, n) as usize, hi.clamp(0, n) as usize)
+        };
+        let (x0, x1) = span(rect[0], rect[2], self.cols, self.width);
+        let (y0, y1) = span(rect[1], rect[3], self.rows, self.height);
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+    }
+
+    /// The cell rows `[first, end)` holding any pixel of `rects`, as
+    /// `cells_covering` widens them; `None` without rects.
+    pub fn rows_covering(&self, rects: &[[i32; 4]]) -> Option<(usize, usize)> {
+        rects.iter().filter_map(|r| self.cells_covering(*r)).map(|c| (c[1], c[3])).reduce(join_rows)
+    }
+
+    /// Whether a row limit left rows of the cell textures stale.
+    pub fn has_stale_rows(&self) -> bool {
+        self.stale_any.iter().any(|a| *a)
+    }
+
+    /// Which rows of plane `index` to send, given the rows changed since the
+    /// last upload and the row limit. Changed rows outside the limit become
+    /// stale; stale rows inside it are sent with the rest.
+    fn plan_upload(&mut self, index: usize, span: (usize, usize)) -> (usize, usize) {
+        let stale = &mut self.stale_rows[index];
+        let Some((lo, hi)) = self.upload_row_limit else {
+            if std::mem::take(&mut self.stale_any[index]) {
+                let first = stale.iter().position(|s| *s).unwrap_or(usize::MAX);
+                let end = stale.iter().rposition(|s| *s).map_or(0, |r| r + 1);
+                stale.fill(false);
+                return join_rows(span, (first, end));
+            }
+            return span;
+        };
+        let (lo, hi) = (lo.min(self.rows), hi.min(self.rows));
+        let mut send = (span.0.max(lo), span.1.min(hi));
+        if send.0 >= send.1 {
+            send = NO_ROWS;
+        }
+        if self.stale_any[index] {
+            for r in lo..hi {
+                if stale[r] {
+                    send = join_rows(send, (r, r + 1));
+                }
+            }
+        }
+        let held = (span.0..span.1.min(lo)).chain(span.0.max(hi)..span.1);
+        for r in held {
+            stale[r] = true;
+            self.stale_any[index] = true;
+        }
+        if send.0 < send.1 {
+            for s in &mut stale[send.0..send.1] {
+                *s = false;
+            }
+        }
+        send
+    }
+
+    /// The textures now hold both planes whole.
+    fn clear_stale(&mut self) {
+        for index in 0..2 {
+            if std::mem::take(&mut self.stale_any[index]) {
+                self.stale_rows[index].fill(false);
+            }
+        }
+    }
+
+    /// The next uploads keep only rows `[first, end)` exact (`None`: all of
+    /// them). Rows left out must not be shown before `mark_upload_full`.
+    pub fn set_upload_row_limit(&mut self, limit: Option<(usize, usize)>) {
+        self.upload_row_limit = limit;
+    }
+
+    /// The next draw uploads both planes whole: rows a row limit kept back
+    /// (now revealed) are never shown stale.
+    pub fn mark_upload_full(&mut self) {
+        self.upload_rows = None;
+    }
+
+    /// Keep the Event Horizon ramp glyphs in the atlas from the next fill on.
+    pub fn want_ramp(&mut self, on: bool) {
+        self.ramp_wanted = on;
+    }
+
+    /// Atlas slots of the ramp glyphs, valid for the planes last filled.
+    #[cfg(test)]
+    pub fn ramp_slots(&self) -> Option<[u16; 10]> {
+        self.ramp
     }
 
     fn cell_rect(&self, c0: usize, r0: usize, c1: usize, r1: usize) -> [i32; 4] {
@@ -375,6 +542,7 @@ impl GpuGrid {
     }
 
     fn reset_atlas(&mut self) {
+        self.ramp = None;
         self.slots.clear();
         if let Some(cache)=self.slot_cache.as_mut(){cache.clear();}
         self.pending_masks.clear();
@@ -393,6 +561,7 @@ impl GpuGrid {
             // pair is cleared and rewritten.
             std::mem::swap(&mut self.fg, &mut self.prev_fg);
             std::mem::swap(&mut self.bg, &mut self.prev_bg);
+            std::mem::swap(&mut self.bg_used, &mut self.prev_bg_used);
             std::mem::swap(&mut self.written, &mut self.prev_written);
             std::mem::swap(&mut self.dense, &mut self.prev_dense);
             self.prev_pending = false;
@@ -410,20 +579,51 @@ impl GpuGrid {
     }
 
     fn fill_once(&mut self, cells: &[DirectCell]) -> Result<bool> {
+        if self.ramp_wanted && self.ramp.is_none() {
+            let mut slots = [0u16; 10];
+            for (slot, ch) in slots.iter_mut().zip(crate::horizon_gpu::RAMP) {
+                match self.slot_for(ch, crate::horizon_gpu::RAMP_STYLE)? {
+                    Some(s) => *slot = s,
+                    None => return Ok(false),
+                }
+            }
+            self.ramp = Some(slots);
+        }
+        // Whether the planes about to be rewritten hold a listed sparse fill.
+        let held_sparse = !self.dense;
         self.dense = cells.len() >= (self.cols * self.rows).div_ceil(4);
         #[cfg(test)]
         if self.listed_only { self.dense = false; }
         // Choose once per frame: sparse TTFx never checks dense/memo flags
         // per cell, and dense runs need not keep a redundant written list.
-        if self.dense { self.fill_cells::<true>(cells) }
-        else { self.fill_cells::<false>(cells) }
+        if self.dense { self.fill_cells::<true>(cells, held_sparse) }
+        else { self.fill_cells::<false>(cells, held_sparse) }
     }
 
-    fn fill_cells<const DENSE: bool>(&mut self, cells: &[DirectCell]) -> Result<bool> {
+    fn fill_cells<const DENSE: bool>(&mut self, cells: &[DirectCell], held_sparse: bool) -> Result<bool> {
         self.unsynced = true;
-        // A full clear streams faster than visiting the written cells.
-        self.fg.fill(0);
-        self.bg.fill(0);
+        // `written` and `dense` describe what these planes hold now: a sparse
+        // fill's cells are the only nonzero bytes. A few of them are cleared
+        // one by one; otherwise a full clear streams faster than visiting
+        // them. A bg plane nothing wrote is already zero.
+        if held_sparse && self.written.len() * 16 < self.cols * self.rows {
+            for &(cell, _) in &self.written {
+                let i = cell as usize * 4;
+                self.fg[i..i + 4].fill(0);
+                if self.bg_used {
+                    self.bg[i..i + 4].fill(0);
+                }
+            }
+        } else {
+            self.fg.fill(0);
+            if self.bg_used {
+                self.bg.fill(0);
+            }
+        }
+        // Until this fill completes, assume the plane holds something: a
+        // retry or a failed fill then clears whatever was written.
+        self.bg_used = true;
+        let mut bg_used = false;
         self.written.clear();
         let tiles_wide = self.cols.div_ceil(TILE_W);
         // Adjacent cells often carry the same glyph and style (a wall, road
@@ -447,6 +647,12 @@ impl GpuGrid {
             if let Some((r, g, b)) = cell.background {
                 self.bg[i..i + 3].copy_from_slice(&[r, g, b]);
                 flags |= 1;
+                bg_used = true;
+            } else if let Some([hi, lo]) = crate::horizon_gpu::depth_bytes(cell.attrs) {
+                // A view depth for the Event Horizon shader, where a cell
+                // without background leaves bg's color unused.
+                self.bg[i..i + 2].copy_from_slice(&[hi, lo]);
+                bg_used = true;
             }
             let blank = cell.ch == ' ' && cell.attrs & (4 | 64) == 0;
             let mut slot = 0u16;
@@ -466,8 +672,17 @@ impl GpuGrid {
             }
             let (r, g, b) = cell.color;
             self.fg[i..i + 4].copy_from_slice(&[r, g, b, (slot & 0xff) as u8]);
-            self.bg[i + 3] = flags | (((slot >> 8) as u8) << 1);
+            let high = flags | (((slot >> 8) as u8) << 1);
+            // A zero byte in a zero plane needs no write; a plane written this
+            // frame may hold an earlier cell at the same index.
+            if high != 0 {
+                bg_used = true;
+                self.bg[i + 3] = high;
+            } else if bg_used {
+                self.bg[i + 3] = 0;
+            }
         }
+        self.bg_used = bg_used;
         Ok(true)
     }
 
@@ -575,6 +790,45 @@ pub struct GpuPipeline {
     clipped_cells: bool,
     last_draw_totals: [u64;2],
     last_draw_work: [u64;3],
+    /// A GLES context: `glInvalidateFramebuffer` takes `GL_COLOR` for the
+    /// default framebuffer there (desktop GL contexts never invalidate).
+    gles: bool,
+    /// The bg texture holds only zeros, so a zero bg plane needs no upload.
+    bg_tex_zero: bool,
+    horizon: HorizonState,
+    horizon_frame: Option<crate::horizon_gpu::HorizonGpuFrame>,
+    /// Cells the last draw ray traced on the GPU.
+    last_horizon_cells: u64,
+}
+
+enum HorizonState {
+    Untried,
+    Ready(HorizonGl),
+    Failed,
+}
+
+/// The Event Horizon programs and the per-cell disk texture.
+struct HorizonGl {
+    disk_program: u32,
+    composite_program: u32,
+    fbo: u32,
+    disk_tex: u32,
+    disk_size: (i32, i32),
+    d_cam_pos: i32,
+    d_cam_right: i32,
+    d_cam_up: i32,
+    d_cam_fwd: i32,
+    d_cam: i32,
+    d_params: i32,
+    d_spot_count: i32,
+    d_spots: i32,
+    c_size: i32,
+    c_grid: i32,
+    c_cell: i32,
+    c_atlas_cols: i32,
+    c_opaque: i32,
+    c_hbounds: i32,
+    c_ramp_slots: i32,
 }
 
 
@@ -639,6 +893,135 @@ unsafe fn compile(kind: u32, header: &str, body: &str) -> Result<u32> {
         return Err(anyhow!("shader: {}", String::from_utf8_lossy(&log[..len.max(0) as usize])));
     }
     Ok(shader)
+}
+
+unsafe fn link(vs: u32, fs: u32) -> Result<u32> {
+    let program = gl::CreateProgram();
+    gl::AttachShader(program, vs);
+    gl::AttachShader(program, fs);
+    gl::LinkProgram(program);
+    gl::DeleteShader(vs);
+    gl::DeleteShader(fs);
+    let mut ok = 0;
+    gl::GetProgramiv(program, gl::LINK_STATUS, &mut ok);
+    if ok == 0 {
+        gl::DeleteProgram(program);
+        return Err(anyhow!("shader program failed to link"));
+    }
+    Ok(program)
+}
+
+fn shader_header(gles: bool) -> &'static str {
+    if gles {
+        "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+    } else {
+        "#version 330 core\n"
+    }
+}
+
+unsafe fn uniform(program: u32, name: &str) -> i32 {
+    let name = CString::new(name).unwrap();
+    gl::GetUniformLocation(program, name.as_ptr())
+}
+
+#[cfg(test)]
+thread_local! { static FORCE_HORIZON_SHADER_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+impl HorizonGl {
+    unsafe fn new(gles: bool) -> Result<Self> {
+        let header = shader_header(gles);
+        let composite = crate::horizon_gpu::composite_fragment(FRAGMENT).ok_or_else(|| anyhow!("composite mark missing"))?;
+        #[cfg(test)]
+        let composite = if FORCE_HORIZON_SHADER_FAILURE.with(|f| f.get()) { "deliberately invalid GLSL".to_string() } else { composite };
+        let program = |fragment: &str| -> Result<u32> {
+            let vs = compile(gl::VERTEX_SHADER, header, VERTEX)?;
+            let fs = match compile(gl::FRAGMENT_SHADER, header, fragment) {
+                Ok(fs) => fs,
+                Err(error) => { gl::DeleteShader(vs); return Err(error); }
+            };
+            link(vs, fs)
+        };
+        let disk_program = program(crate::horizon_gpu::DISK_FRAGMENT)?;
+        let composite_program = match program(&composite) {
+            Ok(p) => p,
+            Err(error) => { gl::DeleteProgram(disk_program); return Err(error); }
+        };
+        gl::UseProgram(disk_program);
+        gl::Uniform1i(uniform(disk_program, "u_fg"), 0);
+        gl::Uniform1i(uniform(disk_program, "u_bg"), 1);
+        gl::UseProgram(composite_program);
+        gl::Uniform1i(uniform(composite_program, "u_fg"), 0);
+        gl::Uniform1i(uniform(composite_program, "u_bg"), 1);
+        gl::Uniform1i(uniform(composite_program, "u_atlas"), 2);
+        gl::Uniform1i(uniform(composite_program, "u_disk"), 3);
+        let mut fbo = 0;
+        gl::GenFramebuffers(1, &mut fbo);
+        let u = |p, n| uniform(p, n);
+        Ok(Self {
+            disk_program,
+            composite_program,
+            fbo,
+            disk_tex: new_texture(),
+            disk_size: (0, 0),
+            d_cam_pos: u(disk_program, "u_cam_pos"),
+            d_cam_right: u(disk_program, "u_cam_right"),
+            d_cam_up: u(disk_program, "u_cam_up"),
+            d_cam_fwd: u(disk_program, "u_cam_fwd"),
+            d_cam: u(disk_program, "u_cam"),
+            d_params: u(disk_program, "u_params"),
+            d_spot_count: u(disk_program, "u_spot_count"),
+            d_spots: u(disk_program, "u_spots"),
+            c_size: u(composite_program, "u_size"),
+            c_grid: u(composite_program, "u_grid"),
+            c_cell: u(composite_program, "u_cell"),
+            c_atlas_cols: u(composite_program, "u_atlas_cols"),
+            c_opaque: u(composite_program, "u_opaque"),
+            c_hbounds: u(composite_program, "u_hbounds"),
+            c_ramp_slots: u(composite_program, "u_ramp_slots"),
+        })
+    }
+
+    /// Size the disk texture to the grid and attach it to the pass-1 target.
+    unsafe fn ensure_target(&mut self, cols: i32, rows: i32) -> bool {
+        if self.disk_size != (cols, rows) {
+            gl::BindTexture(gl::TEXTURE_2D, self.disk_tex);
+            gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, cols, rows, 0, gl::RGBA, gl::UNSIGNED_BYTE, std::ptr::null());
+            gl::BindFramebuffer(gl::FRAMEBUFFER, self.fbo);
+            gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, self.disk_tex, 0);
+            if gl::CheckFramebufferStatus(gl::FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE {
+                return false;
+            }
+            self.disk_size = (cols, rows);
+        }
+        true
+    }
+
+    unsafe fn release(&mut self) {
+        gl::DeleteFramebuffers(1, &self.fbo);
+        gl::DeleteTextures(1, &self.disk_tex);
+        gl::DeleteProgram(self.disk_program);
+        gl::DeleteProgram(self.composite_program);
+    }
+}
+
+/// Discard the color of the bound draw framebuffer before every pixel of it
+/// is redrawn: tile-based GPUs (Apple AGX, Mali, Adreno, PowerVR) then skip
+/// loading the old frame into tile memory. GLES 3.0 core only.
+unsafe fn invalidate_color(gles: bool) {
+    if !gles || !gl::InvalidateFramebuffer::is_loaded() {
+        return;
+    }
+    let mut fb = 0;
+    gl::GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut fb);
+    let attachment = if fb == 0 { gl::COLOR } else { gl::COLOR_ATTACHMENT0 };
+    gl::InvalidateFramebuffer(gl::DRAW_FRAMEBUFFER, 1, &attachment);
+}
+
+/// Whether the viewport is the whole `width x height` surface.
+unsafe fn viewport_is(width: i32, height: i32) -> bool {
+    let mut v = [0i32; 4];
+    gl::GetIntegerv(gl::VIEWPORT, v.as_mut_ptr());
+    v == [0, 0, width, height]
 }
 
 unsafe fn new_texture() -> u32 {
@@ -746,7 +1129,44 @@ impl GpuPipeline {
             clipped_cells,
             last_draw_totals: [0;2],
             last_draw_work: [0;3],
+            gles,
+            bg_tex_zero: false,
+            horizon: HorizonState::Untried,
+            horizon_frame: None,
+            last_horizon_cells: 0,
         })
+    }
+
+    /// Compile the Event Horizon programs on first use; true once they run.
+    /// A failure is final: the scene keeps its CPU ray trace.
+    ///
+    /// # Safety
+    /// The pipeline's context must be current.
+    pub unsafe fn ensure_horizon(&mut self) -> bool {
+        if let HorizonState::Untried = self.horizon {
+            self.horizon = match HorizonGl::new(self.gles) {
+                Ok(h) => HorizonState::Ready(h),
+                Err(error) => {
+                    eprintln!("event horizon shader unavailable ({error}); tracing on the CPU");
+                    while gl::GetError() != gl::NO_ERROR {}
+                    HorizonState::Failed
+                }
+            };
+        }
+        matches!(self.horizon, HorizonState::Ready(_))
+    }
+
+    pub fn horizon_ready(&self) -> bool {
+        matches!(self.horizon, HorizonState::Ready(_))
+    }
+
+    /// The disk the next draws trace and composite; `None` for none.
+    pub fn set_horizon_frame(&mut self, frame: Option<crate::horizon_gpu::HorizonGpuFrame>) {
+        self.horizon_frame = frame;
+    }
+
+    pub fn last_horizon_cells(&self) -> u64 {
+        self.last_horizon_cells
     }
 
     pub fn profile_status(&self, grid: &GpuGrid) -> serde_json::Value {
@@ -827,14 +1247,23 @@ impl GpuPipeline {
             // Only the rows that changed since the last upload: the texture
             // already holds every other row (an effect without backgrounds
             // never sends its bg plane again).
+            let incremental = grid.upload_rows.is_some() && !resized && !grid.unsynced && self.cell_upload_cache.is_none();
             let spans = match grid.upload_rows {
-                Some(spans) if !resized && !grid.unsynced && self.cell_upload_cache.is_none() => spans,
+                Some(spans) if incremental => spans,
                 _ => [(0, rows as usize); 2],
             };
             let row_bytes = cols as usize * 4;
-            for (index,(tex, data)) in [(self.fg_tex, &grid.fg), (self.bg_tex, &grid.bg)].into_iter().enumerate() {
-                let (first, end) = spans[index];
-                if !sent[index] || first >= end {continue;}
+            for index in 0..2 {
+                if !sent[index] {continue;}
+                // Rows hidden under opaque windows wait until they show.
+                let (first, end) = if incremental { grid.plan_upload(index, spans[index]) } else { spans[index] };
+                if first >= end {continue;}
+                let whole = (first, end) == (0, rows as usize);
+                if index == 1 && !resized && !grid.bg_used && self.bg_tex_zero {
+                    // A zero plane over a zero texture: nothing to send.
+                    continue;
+                }
+                let (tex, data) = if index == 0 { (self.fg_tex, &grid.fg) } else { (self.bg_tex, &grid.bg) };
                 let bytes = &data[first * row_bytes..end * row_bytes];
                 self.last_cell_upload_bytes[index]=bytes.len();
                 gl::BindTexture(gl::TEXTURE_2D, tex);
@@ -845,6 +1274,12 @@ impl GpuPipeline {
                     gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, first as i32, cols, (end - first) as i32,
                         gl::RGBA, gl::UNSIGNED_BYTE, bytes.as_ptr() as *const c_void);
                 }
+                if index == 1 {
+                    self.bg_tex_zero = !grid.bg_used && (whole || self.bg_tex_zero);
+                }
+            }
+            if !incremental && sent == [true, true] {
+                grid.clear_stale();
             }
             if let Some(cache)=self.cell_upload_cache.as_mut() {
                 cache.commit((cols,rows),&grid.fg,&grid.bg,sent);
@@ -857,6 +1292,15 @@ impl GpuPipeline {
         if let Some(axis)=self.axis.as_mut(){axis.ensure(grid.width,grid.height,cols,rows);}
         if let Some(timer)=self.timer.as_mut(){timer.after_upload();}
         gl::Disable(gl::BLEND);
+        self.last_horizon_cells = 0;
+        let horizon = self.horizon_frame.filter(|f| {
+            f.has_disk() && (f.cols as i32, f.rows as i32) == (cols, rows) && grid.ramp.is_some()
+        });
+        if let (Some(frame), true) = (horizon, self.horizon_ready()) {
+            self.draw_horizon(grid, opaque, clip, &frame);
+            if let Some(timer)=self.timer.as_mut(){timer.end();}
+            return;
+        }
         gl::UseProgram(self.program);
         gl::Uniform2f(self.u_size, grid.width as f32, grid.height as f32);
         gl::Uniform2f(self.u_grid, cols as f32, rows as f32);
@@ -905,12 +1349,128 @@ impl GpuPipeline {
             // A whole-surface draw is a dense redraw: always the triangle.
             None => {
                 if self.instanced_cells {self.set_cells_mode(&mut mode,false);}
+                if opaque && viewport_is(grid.width, grid.height) {invalidate_color(self.gles);}
                 self.draw_cells(None);
             }
         }
         gl::BindVertexArray(0);
         gl::ActiveTexture(gl::TEXTURE0);
         if let Some(timer)=self.timer.as_mut(){timer.end();}
+    }
+}
+
+impl GpuPipeline {
+    /// Pass 1 ray traces the disk once per visible cell of its rectangle into
+    /// the disk texture; pass 2 shades `clip` (or everything) from the cell
+    /// textures with the resolved disk cells composited over them.
+    unsafe fn draw_horizon(&mut self, grid: &mut GpuGrid, opaque: bool, clip: Option<&[[i32; 4]]>, frame: &crate::horizon_gpu::HorizonGpuFrame) {
+        let (cols, rows) = (grid.cols as i32, grid.rows as i32);
+        let Some(slots) = grid.ramp else { return };
+        let HorizonState::Ready(h) = &mut self.horizon else { return };
+        let [bx0, by0, bx1, by1] = frame.disk_bounds;
+        let bounds = [bx0.max(0) as usize, by0.max(0) as usize, (bx1.max(-1) + 1).min(cols) as usize, (by1.max(-1) + 1).min(rows) as usize];
+        // Pass-1 cells: the disk rectangle, limited to what this draw shows.
+        let mut regions = [[0usize; 4]; 16];
+        let mut count = 0;
+        let mut add = |c: [usize; 4]| {
+            let r = [c[0].max(bounds[0]), c[1].max(bounds[1]), c[2].min(bounds[2]), c[3].min(bounds[3])];
+            if r[0] < r[2] && r[1] < r[3] && count < regions.len() {
+                regions[count] = r;
+                count += 1;
+            }
+        };
+        match clip {
+            None => add([0, 0, cols as usize, rows as usize]),
+            Some(rects) if rects.len() <= 16 => for r in rects { if let Some(c) = grid.cells_covering(*r) { add(c); } },
+            Some(rects) => {
+                if let Some(c) = rects.iter().filter_map(|r| grid.cells_covering(*r)).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]) { add(c); }
+            }
+        }
+        for unit_tex in [(0, self.fg_tex), (1, self.bg_tex), (2, self.atlas_tex), (3, h.disk_tex)] {
+            gl::ActiveTexture(gl::TEXTURE0 + unit_tex.0);
+            gl::BindTexture(gl::TEXTURE_2D, unit_tex.1);
+        }
+        gl::BindVertexArray(self.vao);
+        if count > 0 {
+            let mut prev_fb = 0;
+            gl::GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut prev_fb);
+            let mut viewport = [0i32; 4];
+            gl::GetIntegerv(gl::VIEWPORT, viewport.as_mut_ptr());
+            gl::ActiveTexture(gl::TEXTURE3);
+            let target = h.ensure_target(cols, rows);
+            gl::BindTexture(gl::TEXTURE_2D, 0);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, h.fbo);
+            if target {
+                // Every disk cell pass 2 reads is written below: the old
+                // contents never need to reach tile memory.
+                invalidate_color(self.gles);
+                gl::Viewport(0, 0, cols, rows);
+                gl::UseProgram(h.disk_program);
+                let v3 = |loc, v: [f32; 3]| gl::Uniform3f(loc, v[0], v[1], v[2]);
+                v3(h.d_cam_pos, frame.cam_pos);
+                v3(h.d_cam_right, frame.cam_right);
+                v3(h.d_cam_up, frame.cam_up);
+                v3(h.d_cam_fwd, frame.cam_fwd);
+                gl::Uniform4f(h.d_cam, frame.cam_f, frame.cam_cx, frame.cam_cy, frame.aspect);
+                gl::Uniform4f(h.d_params, frame.hd, frame.time, frame.glow, frame.treble * 0.3 + frame.gulp * 0.6);
+                let spots = (frame.spot_count as usize).min(crate::horizon_gpu::MAX_SPOTS);
+                gl::Uniform1i(h.d_spot_count, spots as i32);
+                if spots > 0 {
+                    gl::Uniform4fv(h.d_spots, spots as i32, frame.spots.as_ptr() as *const f32);
+                }
+                gl::Enable(gl::SCISSOR_TEST);
+                for r in &regions[..count] {
+                    // Texel row y is cell row y: no flip in this target.
+                    gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
+                    gl::DrawArrays(gl::TRIANGLES, 0, 3);
+                    self.last_horizon_cells += ((r[2] - r[0]) * (r[3] - r[1])) as u64;
+                }
+                gl::Disable(gl::SCISSOR_TEST);
+            }
+            gl::BindFramebuffer(gl::FRAMEBUFFER, prev_fb as u32);
+            gl::Viewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+            gl::ActiveTexture(gl::TEXTURE3);
+            gl::BindTexture(gl::TEXTURE_2D, h.disk_tex);
+            if !target {
+                // No target: pass 2 shows the sparse cells alone.
+                count = 0;
+            }
+        }
+        gl::UseProgram(h.composite_program);
+        gl::Uniform2f(h.c_size, grid.width as f32, grid.height as f32);
+        gl::Uniform2f(h.c_grid, cols as f32, rows as f32);
+        gl::Uniform2f(h.c_cell, grid.cell_w as f32, grid.cell_h as f32);
+        gl::Uniform1i(h.c_atlas_cols, grid.atlas_cols);
+        gl::Uniform1i(h.c_opaque, opaque as i32);
+        // No traced cell: an empty rectangle the shader never matches.
+        let hb = if count > 0 { [bounds[0] as i32, bounds[1] as i32, bounds[2] as i32 - 1, bounds[3] as i32 - 1] } else { [1, 1, 0, 0] };
+        gl::Uniform4i(h.c_hbounds, hb[0], hb[1], hb[2], hb[3]);
+        let slots = slots.map(|s| s as i32);
+        gl::Uniform1iv(h.c_ramp_slots, 10, slots.as_ptr());
+        self.last_draw_totals = [0; 2];
+        self.last_draw_work = [3, 1, 0];
+        match clip {
+            Some(rects) => {
+                gl::Enable(gl::SCISSOR_TEST);
+                for r in rects {
+                    gl::Scissor(r[0], grid.height - r[1] - r[3], r[2], r[3]);
+                    gl::DrawArrays(gl::TRIANGLES, 0, 3);
+                    self.last_draw_work[2] += 1;
+                    self.last_draw_totals[0] += 1;
+                    self.last_draw_totals[1] += 3;
+                }
+                gl::Disable(gl::SCISSOR_TEST);
+            }
+            None => {
+                if opaque && viewport_is(grid.width, grid.height) { invalidate_color(self.gles); }
+                gl::DrawArrays(gl::TRIANGLES, 0, 3);
+                    self.last_draw_work[2] += 1;
+                    self.last_draw_totals[0] += 1;
+                    self.last_draw_totals[1] += 3;
+            }
+        }
+        gl::BindVertexArray(0);
+        gl::ActiveTexture(gl::TEXTURE0);
     }
 }
 
@@ -923,6 +1483,11 @@ impl Drop for GpuPipeline {
         let mut current = 0; gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
         if current as u32 == self.program { gl::UseProgram(0); }
         if let Some(axis) = self.axis.as_mut() { axis.release_current(); }
+        if let HorizonState::Ready(h) = &mut self.horizon {
+            let mut current = 0; gl::GetIntegerv(gl::CURRENT_PROGRAM, &mut current);
+            if current as u32 == h.disk_program || current as u32 == h.composite_program { gl::UseProgram(0); }
+            h.release();
+        }
         gl::DeleteTextures(3, [self.fg_tex, self.bg_tex, self.atlas_tex].as_ptr());
         gl::DeleteVertexArrays(1, &self.vao);
         gl::DeleteProgram(self.program);
@@ -1102,6 +1667,221 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The planes as the fill was written before bg tracking: both cleared
+    /// whole, every listed cell writing its bg flags byte.
+    fn reference_planes(grid: &mut GpuGrid, cells: &[DirectCell]) -> (Vec<u8>, Vec<u8>) {
+        let (cols, rows) = (grid.cols, grid.rows);
+        let (mut fg, mut bg) = (vec![0u8; cols * rows * 4], vec![0u8; cols * rows * 4]);
+        for cell in cells.iter().filter(|c| c.x < cols && c.y < rows) {
+            let i = (cell.y * cols + cell.x) * 4;
+            let mut flags = 0u8;
+            if let Some((r, g, b)) = cell.background {
+                bg[i..i + 3].copy_from_slice(&[r, g, b]);
+                flags |= 1;
+            } else if let Some([hi, lo]) = crate::horizon_gpu::depth_bytes(cell.attrs) {
+                bg[i..i + 2].copy_from_slice(&[hi, lo]);
+            }
+            let blank = cell.ch == ' ' && cell.attrs & (4 | 64) == 0;
+            let slot = if !blank && cell.attrs & HIDDEN == 0 { grid.slots[&(cell.ch, cell.attrs & STYLE_BITS)] } else { 0 };
+            let (r, g, b) = cell.color;
+            fg[i..i + 4].copy_from_slice(&[r, g, b, (slot & 0xff) as u8]);
+            bg[i + 3] = flags | (((slot >> 8) as u8) << 1);
+        }
+        (fg, bg)
+    }
+
+    #[test]
+    fn skipping_an_unused_bg_plane_matches_clearing_it_every_frame() {
+        let (cols, rows) = (37, 19);
+        let mut grid = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Reference);
+        grid.set_size(296, 152, 1.);
+        let mut prev: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut seed = 0x77u64;
+        let mut next = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let mut used_then_unused = 0;
+        for step in 0..1500 {
+            // Long stretches without backgrounds after frames with them, dense
+            // and sparse, duplicates, depth-tagged cells and hidden glyphs.
+            let with_bg = (step / 40) % 3 == 0;
+            let count = [0, 3, 60, cols * rows / 3, cols * rows][next(5) as usize];
+            let cells: Vec<DirectCell> = (0..count).map(|_| DirectCell {
+                x: next(cols as u64 + 1) as usize, y: next(rows as u64) as usize,
+                ch: [' ', 'A', '·', '█'][next(4) as usize],
+                color: (next(256) as u8, 1, 2),
+                background: (with_bg && next(3) == 0).then_some((next(256) as u8, 0, 9)),
+                attrs: [0, 1, HIDDEN, 4, 1 | crate::horizon_gpu::depth_attrs(next(70) as f32 * 0.9)][next(5) as usize],
+            }).collect();
+            let was_used = grid.bg_used;
+            grid.fill(&cells).unwrap();
+            if was_used && !grid.bg_used { used_then_unused += 1; }
+            let want = reference_planes(&mut grid, &cells);
+            assert!(grid.fg == want.0 && grid.bg == want.1, "step {step}");
+            assert_eq!(grid.bg_used, grid.bg.iter().any(|b| *b != 0) || grid.bg_used && cells.iter().any(|c| c.background.is_some()), "step {step}");
+            if !grid.bg_used { assert!(grid.bg.iter().all(|b| *b == 0), "step {step}: unused means zero"); }
+            if next(3) != 0 {
+                let tiles = grid.damage_tiles();
+                if let Some((pf, pb)) = &prev {
+                    assert_eq!(tiles, Some(GpuGrid::damage_tiles_reference(cols, rows, (&grid.fg, &grid.bg), (pf, pb))), "step {step}");
+                }
+                prev = Some((grid.fg.clone(), grid.bg.clone()));
+            }
+        }
+        assert!(used_then_unused > 5);
+    }
+
+    /// The merge as it was, a new vector per tile row.
+    fn reference_rects(grid: &GpuGrid, tiles: &[bool]) -> Vec<[i32; 4]> {
+        let tx = grid.cols.div_ceil(TILE_W);
+        let ty = grid.rows.div_ceil(TILE_H);
+        let mut open: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut done = Vec::new();
+        for row in 0..ty {
+            let mut runs = Vec::new();
+            let mut t = 0;
+            while t < tx {
+                if tiles.get(row * tx + t).copied().unwrap_or(false) {
+                    let start = t;
+                    while t < tx && tiles[row * tx + t] { t += 1; }
+                    runs.push((start, t));
+                } else { t += 1; }
+            }
+            let mut next = Vec::new();
+            for (start, end) in runs {
+                if let Some(i) = open.iter().position(|o| o.0 == start && o.1 == end && o.3 + 1 == row) {
+                    let mut run = open.swap_remove(i);
+                    run.3 = row;
+                    next.push(run);
+                } else { next.push((start, end, row, row)); }
+            }
+            done.append(&mut open);
+            open = next;
+        }
+        done.append(&mut open);
+        done.into_iter().map(|(s, e, r0, r1)| grid.cell_rect(s * TILE_W, r0 * TILE_H, e * TILE_W, (r1 + 1) * TILE_H)).collect()
+    }
+
+    #[test]
+    fn reused_scratch_merges_tiles_exactly_as_before() {
+        let mut seed = 0x1234u64;
+        let mut next = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let mut out = vec![];
+        for (cols, rows) in [(40, 20), (61, 23), (936, 279), (1, 1), (9, 5)] {
+            let mut grid = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Reference);
+            grid.width = cols as i32 * 4;
+            grid.height = rows as i32 * 8;
+            let n = cols.div_ceil(TILE_W) * rows.div_ceil(TILE_H);
+            for density in [0, 1, 5, 30, 70, 100] {
+                for _ in 0..20 {
+                    let tiles: Vec<bool> = (0..n).map(|_| next(100) < density).collect();
+                    grid.tiles_to_rects_into(&tiles, &mut out);
+                    assert_eq!(out, reference_rects(&grid, &tiles));
+                    assert_eq!(grid.tiles_to_rects(&tiles), out);
+                    // A short list is read as far as it goes, never past it.
+                    let short = &tiles[..n / 2];
+                    let rects = grid.tiles_to_rects(short);
+                    assert!(rects.len() <= out.len() + rows.div_ceil(TILE_H));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_cells_mark_exactly_their_tiles() {
+        let mut grid = grid_with(&[]);
+        let mut tiles = vec![false; 25];
+        grid.damage_cells(&mut tiles, [9, 5, 17, 5]);
+        let set: Vec<_> = tiles.iter().enumerate().filter(|t| *t.1).map(|t| t.0).collect();
+        assert_eq!(set, vec![6, 7]);
+        grid.damage_cells(&mut tiles, [-5, -5, -1, 3]);
+        grid.damage_cells(&mut tiles, [40, 0, 50, 3]);
+        grid.damage_cells(&mut tiles, [3, 2, 1, 2]);
+        assert_eq!(tiles.iter().filter(|t| **t).count(), 2, "nothing off the grid or inverted");
+        grid.damage_cells(&mut tiles, [-3, -3, 100, 100]);
+        assert!(tiles.iter().all(|t| *t));
+        grid.force_full = false;
+        let _ = &mut grid;
+    }
+
+    #[test]
+    fn covering_cells_hold_every_pixel_of_a_rectangle() {
+        // Cell k spans pixels [floor(k * size / n), floor((k + 1) * size / n)).
+        let cell_of = |p: i32, n: usize, size: i32| (0..n).find(|&k| p < ((k + 1) as i64 * size as i64 / n as i64) as i32).unwrap();
+        let mut seed = 0x99u64;
+        let mut next = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        for (cols, rows, w, h) in [(40, 20, 400, 200), (237, 61, 2560, 1600), (936, 279, 3456, 2234), (7, 5, 13, 11)] {
+            let mut grid = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Reference);
+            grid.width = w;
+            grid.height = h;
+            for _ in 0..300 {
+                let (x, y) = (next(w as u64) as i32, next(h as u64) as i32);
+                let r = [x, y, 1 + next((w - x) as u64) as i32, 1 + next((h - y) as u64) as i32];
+                let c = grid.cells_covering(r).unwrap();
+                for (px, py) in [(r[0], r[1]), (r[0] + r[2] - 1, r[1] + r[3] - 1), (r[0] + r[2] / 2, r[1])] {
+                    let (cx, cy) = (cell_of(px, cols, w), cell_of(py, rows, h));
+                    assert!(cx >= c[0] && cx < c[2] && cy >= c[1] && cy < c[3], "{r:?} pixel {px},{py} cell {cx},{cy} not in {c:?}");
+                }
+                let (lo, hi) = grid.rows_covering(&[r]).unwrap();
+                assert_eq!((lo, hi), (c[1], c[3]));
+            }
+            assert_eq!(grid.cells_covering([0, 0, 0, 5]), None);
+            assert_eq!(grid.rows_covering(&[]), None);
+        }
+    }
+
+    #[test]
+    fn row_limited_uploads_keep_every_shown_row_exact_and_send_held_rows_later() {
+        // A CPU model of the cell textures under `draw`'s upload rules.
+        let (cols, rows) = (30, 40);
+        let mut grid = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Reference);
+        grid.set_size(300, 400, 1.);
+        let mut tex: Option<[Vec<u8>; 2]> = None;
+        let mut seed = 0x5eedu64;
+        let mut next = move |n: u64| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed % n };
+        let (mut held, mut sent_rows, mut full_rows) = (0usize, 0usize, 0usize);
+        for step in 0..3000 {
+            let cells: Vec<DirectCell> = (0..[0, 2, 6, 200][next(4) as usize]).map(|_| DirectCell {
+                x: next(cols as u64) as usize, y: next(rows as u64) as usize, ch: ' ',
+                color: (next(256) as u8, 3, 4), background: (next(4) == 0).then_some((1, 2, 3)), attrs: 0,
+            }).collect();
+            grid.fill(&cells).unwrap();
+            if next(5) != 0 { let _ = grid.damage_tiles(); }
+            let limit = match next(6) {
+                0 => None,
+                1 => Some((0, rows)),
+                _ => { let a = next(rows as u64) as usize; Some((a, (a + 1 + next(rows as u64) as usize).min(rows))) }
+            };
+            grid.set_upload_row_limit(limit);
+            // `draw`'s upload decisions, without GL.
+            let row = cols * 4;
+            let incremental = grid.upload_rows.is_some() && tex.is_some() && !grid.unsynced;
+            let spans = match grid.upload_rows { Some(s) if incremental => s, _ => [(0, rows); 2] };
+            let t = tex.get_or_insert_with(|| [vec![0; cols * rows * 4], vec![0; cols * rows * 4]]);
+            for index in 0..2 {
+                let (first, end) = if incremental { grid.plan_upload(index, spans[index]) } else { spans[index] };
+                if first >= end { continue; }
+                let plane = if index == 0 { &grid.fg } else { &grid.bg };
+                t[index][first * row..end * row].copy_from_slice(&plane[first * row..end * row]);
+                sent_rows += end - first;
+            }
+            // What the same uploads sent before the limit existed.
+            full_rows += spans.iter().map(|s| s.1.saturating_sub(s.0)).sum::<usize>();
+            if !incremental { grid.clear_stale(); }
+            grid.upload_rows = (!grid.unsynced).then_some([NO_ROWS; 2]);
+            if grid.unsynced { continue; }
+            let (lo, hi) = limit.unwrap_or((0, rows));
+            for index in 0..2 {
+                let plane = if index == 0 { &grid.fg } else { &grid.bg };
+                for y in lo..hi {
+                    assert_eq!(t[index][y * row..(y + 1) * row], plane[y * row..(y + 1) * row], "step {step} plane {index} row {y} limit {limit:?}");
+                }
+                if limit.is_none() { assert_eq!(&t[index], plane, "step {step}: no limit, all exact"); }
+            }
+            if grid.has_stale_rows() { held += 1; }
+        }
+        assert!(held > 100, "rows were held back {held} times");
+        assert!(sent_rows * 10 < full_rows * 9, "{sent_rows} rows sent, {full_rows} without the limit");
     }
 
     #[test]
