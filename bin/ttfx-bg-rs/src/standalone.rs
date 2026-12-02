@@ -385,8 +385,9 @@ pub fn run(args: &[String]) -> Result<()> {
             let pointer = pointer.clone();
             let eye = opts.interactive_eye;
             let tunnel=opts.interactive_tunnel;let scene=opts.neon_scene;
-            // Scenes slow down while windows cover their output.
-            let output = opts.output.clone();
+            // Scenes slow down and cull while windows cover a background.
+            // Overlay layers (screensavers) sit above windows and never cull.
+            let output = (!opts.overlay).then(|| opts.output.clone()).flatten();
             if pointer.is_some() && (scene.is_some() || tunnel) && output.is_some() {
                 crate::occlusion::start();
             }

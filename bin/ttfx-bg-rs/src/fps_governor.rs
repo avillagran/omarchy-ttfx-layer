@@ -5,9 +5,10 @@
 //! any machine. `TTFX_BG_MAX_FPS=<n>` fixes the ceiling. `TTFX_BG_MAX_FPS=auto`
 //! measures what one frame costs this process in CPU time and picks the
 //! highest ceiling that keeps the process inside a CPU budget (default 25% of
-//! one core, `TTFX_BG_CPU_BUDGET` as a fraction). Where the kernel exposes
-//! how busy the GPU is (Intel RC6 residency, AMD `gpu_busy_percent`), the
-//! ceiling must also keep the whole GPU under `TTFX_BG_GPU_BUDGET` (default
+//! one core, `TTFX_BG_CPU_BUDGET` as a fraction). Where the system exposes
+//! how busy the GPU is (Intel RC6 residency, AMD `gpu_busy_percent`, Apple
+//! Silicon `agx_stats` under Asahi, NVIDIA through NVML when its library is
+//! installed), the ceiling must also keep the whole GPU under `TTFX_BG_GPU_BUDGET` (default
 //! 30%): on old laptops compositing each frame costs more GPU than drawing it
 //! costs CPU. A 2015 MacBook Pro lands around 24 fps; a current machine
 //! climbs to the refresh rate of its display, and never past it: frames the
@@ -28,10 +29,12 @@
 //! live would make the picture jump.
 //!
 //! A background nobody is watching closely does not need the display's
-//! rate: while tiled windows cover it, or after `REST_AFTER` without the
-//! cursor moving or any sound, scenes drop to `REST_FPS`
-//! (`TTFX_BG_REST_FPS`, 0 turns it off) and climb back as soon as the
-//! desktop shows again and the cursor moves or a note plays.
+//! rate: while windows cover it, while the cursor rests over an application
+//! window (the user is typing, scrolling or dragging in it, and the
+//! compositor and GPU should serve that app first), or after `REST_AFTER`
+//! without the cursor moving or any sound, scenes drop to `REST_FPS`
+//! (`TTFX_BG_REST_FPS`, 0 turns it off) and climb back to the full ceiling
+//! as soon as the cursor moves over bare desktop or a note plays there.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -219,6 +222,7 @@ pub struct Rest {
     fps: Option<f64>,
     point: Option<(f32, f32)>,
     active: Instant,
+    over_window: bool,
 }
 impl Rest {
     pub fn new() -> Self {
@@ -230,18 +234,37 @@ impl Rest {
         Self::with(fps, Instant::now())
     }
     fn with(fps: Option<f64>, now: Instant) -> Self {
-        Self { fps, point: None, active: now }
+        Self { fps, point: None, active: now, over_window: false }
     }
     /// The ceiling for this frame: the rest rate while windows cover the
-    /// background or once the cursor and the sound have been still for
-    /// `REST_AFTER`, and `cap` otherwise.
-    pub fn ceiling(&mut self, now: Instant, point: Option<(f32, f32)>, bass: f32, treble: f32, covered: bool, cap: f64) -> f64 {
+    /// background, while the cursor is over an application window, or once
+    /// the cursor and the sound have been still for `REST_AFTER`; `cap`
+    /// otherwise. A fixed `cap` (a `fps=` setting) rests the same way.
+    pub fn ceiling(
+        &mut self,
+        now: Instant,
+        point: Option<(f32, f32)>,
+        bass: f32,
+        treble: f32,
+        covered: bool,
+        cursor_over_window: bool,
+        cap: f64,
+    ) -> f64 {
         if point != self.point || bass > SILENCE || treble > SILENCE {
             self.point = point;
+            // Moving inside an app window or music under it is the user's
+            // work, not the desktop's: it does not wake the scene.
+            if !cursor_over_window {
+                self.active = now;
+            }
+        }
+        if self.over_window && !cursor_over_window {
+            // Back on the bare desktop: wake at once.
             self.active = now;
         }
+        self.over_window = cursor_over_window;
         match self.fps {
-            Some(rest) if covered || now.duration_since(self.active) >= REST_AFTER => cap.min(rest),
+            Some(rest) if covered || cursor_over_window || now.duration_since(self.active) >= REST_AFTER => cap.min(rest),
             _ => cap,
         }
     }
@@ -254,12 +277,17 @@ pub struct DensityLearning {
     pub density: i32,
 }
 
-/// How busy the GPU is, from the kernel.
+/// How busy the GPU is, from the kernel or the vendor's library.
 enum GpuMeter {
     /// Milliseconds the GPU spent idle (Intel RC6); busy = 1 - idle / elapsed.
     IdleResidency(PathBuf),
     /// Instantaneous busy percentage (AMD), averaged over samples.
     BusyPercent(PathBuf),
+    /// Monotonic nanoseconds the GPU spent busy (Apple AGX under Asahi,
+    /// `busy_ns` in `agx_stats`); busy = delta / elapsed.
+    BusyNs(PathBuf),
+    /// NVIDIA utilisation from NVML, loaded at run time; averaged over samples.
+    Nvml(nvml::Nvml),
 }
 
 impl GpuMeter {
@@ -281,13 +309,119 @@ impl GpuMeter {
             if read_number(&busy).is_some() {
                 return Some(GpuMeter::BusyPercent(busy));
             }
+            let agx = card.join("device/agx_stats");
+            if read_busy_ns(&agx).is_some() {
+                return Some(GpuMeter::BusyNs(agx));
+            }
         }
         None
     }
 
+    /// The kernel's meter when there is one, else NVML when its library loads.
+    fn find_any(drm: &Path) -> Option<Self> {
+        Self::find(drm).or_else(|| nvml::Nvml::open().map(GpuMeter::Nvml))
+    }
+
     fn describe(&self) -> String {
         match self {
-            GpuMeter::IdleResidency(p) | GpuMeter::BusyPercent(p) => p.display().to_string(),
+            GpuMeter::IdleResidency(p) | GpuMeter::BusyPercent(p) | GpuMeter::BusyNs(p) => p.display().to_string(),
+            GpuMeter::Nvml(_) => "NVML".to_string(),
+        }
+    }
+}
+
+/// `busy_ns` from an `agx_stats` file: `busy_ns <n>` (also `busy_ns: <n>` or
+/// `busy_ns=<n>`) on its own line among other counters.
+fn parse_busy_ns(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("busy_ns")?;
+        let rest = rest.trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+fn read_busy_ns(path: &Path) -> Option<u64> {
+    parse_busy_ns(&std::fs::read_to_string(path).ok()?)
+}
+
+/// Busy fraction from two monotonic busy-nanosecond counters `elapsed_ns` apart.
+fn busy_fraction_ns(start: u64, now: u64, elapsed_ns: f64) -> f64 {
+    (now.saturating_sub(start) as f64 / elapsed_ns.max(1.0)).clamp(0.0, 1.0)
+}
+
+/// NVIDIA's management library, opened with `dlopen` so the binary never
+/// links it: a machine without it (or without an NVIDIA GPU) just has no meter.
+mod nvml {
+    use std::ffi::{c_int, c_uint, c_void, CStr};
+
+    #[repr(C)]
+    struct Utilization {
+        gpu: c_uint,
+        memory: c_uint,
+    }
+    type Init = unsafe extern "C" fn() -> c_int;
+    type HandleByIndex = unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int;
+    type GetUtilization = unsafe extern "C" fn(*mut c_void, *mut Utilization) -> c_int;
+    type Shutdown = unsafe extern "C" fn() -> c_int;
+
+    pub struct Nvml {
+        library: *mut c_void,
+        device: *mut c_void,
+        utilization: GetUtilization,
+        shutdown: Shutdown,
+    }
+    // NVML is thread-safe; the handle moves once, to the governor thread.
+    unsafe impl Send for Nvml {}
+
+    unsafe fn symbol<T: Copy>(library: *mut c_void, name: &CStr) -> Option<T> {
+        let pointer = libc::dlsym(library, name.as_ptr());
+        // SAFETY: T is a function pointer type of the same size as a pointer.
+        (!pointer.is_null()).then(|| std::mem::transmute_copy::<*mut c_void, T>(&pointer))
+    }
+
+    impl Nvml {
+        pub fn open() -> Option<Self> {
+            unsafe {
+                let library = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if library.is_null() {
+                    return None;
+                }
+                let loaded = (|| {
+                    let init: Init = symbol(library, c"nvmlInit_v2")?;
+                    let by_index: HandleByIndex = symbol(library, c"nvmlDeviceGetHandleByIndex_v2")?;
+                    let utilization: GetUtilization = symbol(library, c"nvmlDeviceGetUtilizationRates")?;
+                    let shutdown: Shutdown = symbol(library, c"nvmlShutdown")?;
+                    if init() != 0 {
+                        return None;
+                    }
+                    let mut device = std::ptr::null_mut();
+                    if by_index(0, &mut device) != 0 || device.is_null() {
+                        shutdown();
+                        return None;
+                    }
+                    Some(Self { library, device, utilization, shutdown })
+                })();
+                if loaded.is_none() {
+                    libc::dlclose(library);
+                }
+                loaded
+            }
+        }
+
+        /// GPU utilisation over the driver's last sample period, 0..1.
+        pub fn busy(&self) -> Option<f64> {
+            let mut u = Utilization { gpu: 0, memory: 0 };
+            let status = unsafe { (self.utilization)(self.device, &mut u) };
+            (status == 0).then(|| (u.gpu.min(100) as f64) / 100.0)
+        }
+    }
+
+    impl Drop for Nvml {
+        fn drop(&mut self) {
+            unsafe {
+                (self.shutdown)();
+                libc::dlclose(self.library);
+            }
         }
     }
 }
@@ -300,6 +434,7 @@ fn read_number(path: &Path) -> Option<f64> {
 struct GpuSampler {
     meter: GpuMeter,
     idle_start: f64,
+    busy_ns_start: u64,
     since: Instant,
     busy_sum: f64,
     samples: u32,
@@ -309,17 +444,24 @@ impl GpuSampler {
     fn new(meter: GpuMeter) -> Self {
         let idle_start = match &meter {
             GpuMeter::IdleResidency(p) => read_number(p).unwrap_or(0.0),
-            GpuMeter::BusyPercent(_) => 0.0,
+            _ => 0.0,
         };
-        Self { meter, idle_start, since: Instant::now(), busy_sum: 0.0, samples: 0 }
+        let busy_ns_start = match &meter {
+            GpuMeter::BusyNs(p) => read_busy_ns(p).unwrap_or(0),
+            _ => 0,
+        };
+        Self { meter, idle_start, busy_ns_start, since: Instant::now(), busy_sum: 0.0, samples: 0 }
     }
 
     fn sample(&mut self) {
-        if let GpuMeter::BusyPercent(p) = &self.meter {
-            if let Some(v) = read_number(p) {
-                self.busy_sum += v / 100.0;
-                self.samples += 1;
-            }
+        let busy = match &self.meter {
+            GpuMeter::BusyPercent(p) => read_number(p).map(|v| v / 100.0),
+            GpuMeter::Nvml(n) => n.busy(),
+            _ => None,
+        };
+        if let Some(v) = busy {
+            self.busy_sum += v;
+            self.samples += 1;
         }
     }
 
@@ -333,7 +475,14 @@ impl GpuSampler {
                 self.idle_start = idle;
                 Some(busy.clamp(0.0, 1.0))
             }
-            GpuMeter::BusyPercent(_) => (self.samples > 0).then(|| self.busy_sum / self.samples as f64),
+            GpuMeter::BusyNs(p) => {
+                let busy_ns = read_busy_ns(p)?;
+                let elapsed_ns = self.since.elapsed().as_secs_f64() * 1e9;
+                let busy = busy_fraction_ns(self.busy_ns_start, busy_ns, elapsed_ns);
+                self.busy_ns_start = busy_ns;
+                Some(busy)
+            }
+            GpuMeter::BusyPercent(_) | GpuMeter::Nvml(_) => (self.samples > 0).then(|| self.busy_sum / self.samples as f64),
         };
         self.since = Instant::now();
         self.busy_sum = 0.0;
@@ -461,7 +610,7 @@ pub fn start_remembering(
             set_cap(first);
             let budget = budget_from_env("TTFX_BG_CPU_BUDGET", (DEFAULT_BUDGET * work.max(1.0)).min(MAX_BUDGET));
             let gpu_budget = budget_from_env("TTFX_BG_GPU_BUDGET", DEFAULT_GPU_BUDGET);
-            let meter = GpuMeter::find(Path::new("/sys/class/drm"));
+            let meter = GpuMeter::find_any(Path::new("/sys/class/drm"));
             log(format!(
                 "fps governor: auto up to {top} fps, budget {:.1}% of one core{}, starting at {first} fps{}",
                 budget * 100.0,
@@ -729,20 +878,42 @@ mod tests {
         let at = |s: f64| t0 + Duration::from_secs_f64(s);
         let mut rest = Rest::with(Some(30.0), t0);
         let here = Some((0.5, 0.5));
-        assert_eq!(rest.ceiling(at(0.0), here, 0.0, 0.0, false, 60.0), 60.0);
-        assert_eq!(rest.ceiling(at(7.9), here, 0.0, 0.0, false, 60.0), 60.0);
-        assert_eq!(rest.ceiling(at(8.1), here, 0.0, 0.0, false, 60.0), 30.0);
-        assert_eq!(rest.ceiling(at(8.2), here, 0.0, 0.0, false, 24.0), 24.0, "never above the governor");
-        assert_eq!(rest.ceiling(at(9.0), Some((0.6, 0.5)), 0.0, 0.0, false, 60.0), 60.0, "the cursor wakes it");
-        assert_eq!(rest.ceiling(at(17.5), Some((0.6, 0.5)), 0.0, 0.0, false, 60.0), 30.0);
-        assert_eq!(rest.ceiling(at(18.0), Some((0.6, 0.5)), 0.2, 0.0, false, 60.0), 60.0, "music wakes it");
-        assert_eq!(rest.ceiling(at(25.0), Some((0.6, 0.5)), 0.01, 0.02, false, 60.0), 60.0);
-        assert_eq!(rest.ceiling(at(26.5), Some((0.6, 0.5)), 0.01, 0.02, false, 60.0), 30.0, "hiss is silence");
-        assert_eq!(rest.ceiling(at(27.0), None, 0.0, 0.0, false, 60.0), 60.0, "leaving the screen is a move");
-        assert_eq!(rest.ceiling(at(27.1), Some((0.2, 0.2)), 0.5, 0.0, true, 60.0), 30.0, "windows cover it, cursor or not");
-        assert_eq!(rest.ceiling(at(27.2), Some((0.3, 0.2)), 0.0, 0.0, false, 60.0), 60.0, "the desktop shows again");
+        assert_eq!(rest.ceiling(at(0.0), here, 0.0, 0.0, false, false, 60.0), 60.0);
+        assert_eq!(rest.ceiling(at(7.9), here, 0.0, 0.0, false, false, 60.0), 60.0);
+        assert_eq!(rest.ceiling(at(8.1), here, 0.0, 0.0, false, false, 60.0), 30.0);
+        assert_eq!(rest.ceiling(at(8.2), here, 0.0, 0.0, false, false, 24.0), 24.0, "never above the governor");
+        assert_eq!(rest.ceiling(at(9.0), Some((0.6, 0.5)), 0.0, 0.0, false, false, 60.0), 60.0, "the cursor wakes it");
+        assert_eq!(rest.ceiling(at(17.5), Some((0.6, 0.5)), 0.0, 0.0, false, false, 60.0), 30.0);
+        assert_eq!(rest.ceiling(at(18.0), Some((0.6, 0.5)), 0.2, 0.0, false, false, 60.0), 60.0, "music wakes it");
+        assert_eq!(rest.ceiling(at(25.0), Some((0.6, 0.5)), 0.01, 0.02, false, false, 60.0), 60.0);
+        assert_eq!(rest.ceiling(at(26.5), Some((0.6, 0.5)), 0.01, 0.02, false, false, 60.0), 30.0, "hiss is silence");
+        assert_eq!(rest.ceiling(at(27.0), None, 0.0, 0.0, false, false, 60.0), 60.0, "leaving the screen is a move");
+        assert_eq!(rest.ceiling(at(27.1), Some((0.2, 0.2)), 0.5, 0.0, true, false, 60.0), 30.0, "windows cover it, cursor or not");
+        assert_eq!(rest.ceiling(at(27.2), Some((0.3, 0.2)), 0.0, 0.0, false, false, 60.0), 60.0, "the desktop shows again");
         let mut off = Rest::with(None, t0);
-        assert_eq!(off.ceiling(at(100.0), here, 0.0, 0.0, false, 60.0), 60.0);
+        assert_eq!(off.ceiling(at(100.0), here, 0.0, 0.0, false, false, 60.0), 60.0);
+        assert_eq!(off.ceiling(at(100.1), here, 0.0, 0.0, true, true, 60.0), 60.0, "TTFX_BG_REST_FPS=0 never rests");
+    }
+
+    #[test]
+    fn working_inside_a_window_rests_and_the_bare_desktop_wakes_at_once() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut rest = Rest::with(Some(REST_FPS), t0);
+        // Typing, scrolling or dragging in an app: the cursor moves over a
+        // window and music plays, yet the scene rests, even under fps=120.
+        assert_eq!(rest.ceiling(at(0.0), Some((0.5, 0.5)), 0.0, 0.0, false, true, 120.0), REST_FPS);
+        assert_eq!(rest.ceiling(at(0.1), Some((0.55, 0.5)), 0.0, 0.0, false, true, 120.0), REST_FPS);
+        assert_eq!(rest.ceiling(at(0.2), Some((0.6, 0.52)), 0.6, 0.4, false, true, 120.0), REST_FPS);
+        assert_eq!(rest.ceiling(at(20.0), Some((0.6, 0.52)), 0.0, 0.0, false, true, 120.0), REST_FPS);
+        // The cursor reaches bare desktop: the full cap at once, even after a long rest.
+        assert_eq!(rest.ceiling(at(20.1), Some((0.9, 0.1)), 0.0, 0.0, false, false, 120.0), 120.0);
+        assert_eq!(rest.ceiling(at(27.0), Some((0.9, 0.1)), 0.0, 0.0, false, false, 120.0), 120.0);
+        assert_eq!(rest.ceiling(at(28.2), Some((0.9, 0.1)), 0.0, 0.0, false, false, 120.0), REST_FPS, "still desktop rests again");
+        assert_eq!(rest.ceiling(at(28.3), Some((0.9, 0.1)), 0.3, 0.0, false, false, 120.0), 120.0, "music on the desktop wakes it");
+        assert_eq!(rest.ceiling(at(28.4), Some((0.5, 0.5)), 0.3, 0.0, false, true, 60.0), REST_FPS);
+        // Never above a cap below the rest rate.
+        assert_eq!(rest.ceiling(at(28.5), Some((0.5, 0.5)), 0.0, 0.0, false, true, 20.0), 20.0);
     }
 
     #[test]
@@ -788,6 +959,58 @@ mod tests {
         std::fs::write(root.join("card0/power/rc6_residency_ms"), "123456\n").unwrap();
         assert!(matches!(GpuMeter::find(&root), Some(GpuMeter::IdleResidency(_))));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn agx_stats_are_parsed_and_found_on_apple_silicon() {
+        assert_eq!(parse_busy_ns("busy_ns 123456789\n"), Some(123_456_789));
+        assert_eq!(parse_busy_ns("active_ns 5\nbusy_ns 18446744073709551615\ncycles 9\n"), Some(u64::MAX));
+        assert_eq!(parse_busy_ns("busy_ns: 42"), Some(42));
+        assert_eq!(parse_busy_ns("busy_ns=7 extra"), Some(7));
+        assert_eq!(parse_busy_ns("busy_nsx 7"), None);
+        assert_eq!(parse_busy_ns("idle_ns 7\n"), None);
+        assert_eq!(parse_busy_ns("busy_ns nope"), None);
+        // Half the period busy; a counter that went backwards reads idle.
+        assert_eq!(busy_fraction_ns(1_000, 501_000, 1e6), 0.5);
+        assert_eq!(busy_fraction_ns(1_000, 9_000_000, 1e6), 1.0);
+        assert_eq!(busy_fraction_ns(5_000, 1_000, 1e6), 0.0);
+        // A temp sysfs fixture: individual files only, removed one by one.
+        let root = std::env::temp_dir().join(format!("ttfx-gov-agx-{}", std::process::id()));
+        let device = root.join("card0/device");
+        std::fs::create_dir_all(&device).unwrap();
+        let stats = device.join("agx_stats");
+        std::fs::write(&stats, "busy_ns 1000\n").unwrap();
+        let meter = GpuMeter::find(&root);
+        assert!(matches!(meter, Some(GpuMeter::BusyNs(ref p)) if *p == stats));
+        let mut sampler = GpuSampler::new(meter.unwrap());
+        assert_eq!(sampler.busy_ns_start, 1000);
+        std::fs::write(&stats, format!("busy_ns {}\n", 1000 + 3_000_000_000u64)).unwrap();
+        // Busier than the real time elapsed: clamped to the whole GPU.
+        assert_eq!(sampler.take(), Some(1.0));
+        assert_eq!(sampler.busy_ns_start, 3_000_001_000);
+        std::fs::write(&stats, "garbage\n").unwrap();
+        assert!(GpuMeter::find(&root).is_none(), "an unreadable counter is no meter");
+        std::fs::remove_file(&stats).unwrap();
+        std::fs::remove_dir(&device).unwrap();
+        std::fs::remove_dir(root.join("card0")).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
+
+    #[test]
+    fn a_missing_nvml_library_is_simply_no_meter() {
+        // On machines without the NVIDIA driver this is None; with it, a
+        // working handle must report a fraction.
+        if let Some(n) = nvml::Nvml::open() {
+            let busy = n.busy();
+            eprintln!("NVML busy {busy:?}");
+            assert!(busy.is_none_or(|b| (0.0..=1.0).contains(&b)));
+            // Opening, reading and closing again must not leak or fail.
+            drop(n);
+            assert!(nvml::Nvml::open().is_some());
+        }
+        if let Some(meter) = GpuMeter::find_any(Path::new("/sys/class/drm")) {
+            eprintln!("GPU meter on this machine: {}", meter.describe());
+        }
     }
 
     #[test]

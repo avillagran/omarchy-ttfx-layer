@@ -173,10 +173,12 @@ impl Scene {
             return if PRINT { 1 } else { 0 };
         }
         let mut slot = self.raster.borrow_mut();
-        let r = match slot.take() {
+        let mut r = match slot.take() {
             Some(r) if r.fits(cols, rows) => r,
             _ => Raster::new(cols, rows),
         };
+        // Cells opaque windows hide are neither shaded nor sent.
+        r.set_mask(crate::occlusion::current_mask(cols, rows));
         let mut c = Canvas {
             r,
             cols,
@@ -1270,9 +1272,9 @@ pub(crate) fn arrival_visibility(z: f32, far: f32, near: f32) -> f32 {
 }
 fn scale(c: Color, k: f32) -> Color {
     (
-        (c.0 as f32 * k).clamp(0., 255.) as u8,
-        (c.1 as f32 * k).clamp(0., 255.) as u8,
-        (c.2 as f32 * k).clamp(0., 255.) as u8,
+        (c.0 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.1 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
 }
 struct Canvas {
@@ -1603,7 +1605,10 @@ pub fn run(
             wakeup.notify()?;
         }
         let cap = crate::max_fps().unwrap_or(60.).clamp(1., 240.);
-        let period = Duration::from_secs_f64(1. / rest.ceiling(begin, point, sound.bass, sound.treble, crate::occlusion::current_covered(), cap));
+        // Working in an app window (the cursor over it) rests the scene even
+        // under a fixed fps; the bare desktop wakes it to the full cap.
+        let over = crate::occlusion::current_cursor_over_window(point);
+        let period = Duration::from_secs_f64(1. / rest.ceiling(begin, point, sound.bass, sound.treble, crate::occlusion::current_covered(), over, cap));
         if let Some(left) = period.checked_sub(begin.elapsed()) {
             std::thread::sleep(left);
         }

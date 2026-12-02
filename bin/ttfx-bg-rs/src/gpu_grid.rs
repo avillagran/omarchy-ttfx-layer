@@ -776,9 +776,18 @@ impl GpuPipeline {
         if instances==Some(0) {return;}
         if let Some(count)=instances {gl::DrawArraysInstanced(gl::TRIANGLES,0,6,count);}
         else {gl::DrawArrays(gl::TRIANGLES,0,3);}
+        self.last_draw_work=instances.map(|n|[6,n as u64,self.last_draw_work[2]]).unwrap_or([3,1,self.last_draw_work[2]]);
         self.last_draw_work[2]+=1;
         self.last_draw_totals[0]+=1;
         self.last_draw_totals[1]+=instances.map(|n|6*n as u64).unwrap_or(3);
+    }
+    /// Select per-cell quads or the fullscreen triangle for the next draw,
+    /// touching the uniform only when the mode changes.
+    unsafe fn set_cells_mode(&mut self,mode:&mut Option<bool>,quads:bool) {
+        if *mode!=Some(quads) {
+            gl::Uniform1i(self.u_cells_mode,quads as i32);
+            *mode=Some(quads);
+        }
     }
 
     /// Upload changed state and shade `clip` (top-left based framebuffer
@@ -858,12 +867,12 @@ impl GpuPipeline {
         let instances=if self.instanced_cells {
             let count=crate::gpu_cell_quads::instance_count(cols,rows,grid.width,grid.height);
             if count.is_none() { self.draw_fallback = Some("unsafe_cell_geometry"); }
-            gl::Uniform1i(self.u_cells_mode,count.is_some() as i32);
             count
         } else {None};
-        if instances.is_some() {gl::Uniform4i(self.u_cell_range,0,0,cols,rows);}
+        // u_cells_mode as last set in this draw; None = not yet.
+        let mut mode=None;
         self.last_draw_totals=[0;2];
-        self.last_draw_work=instances.map(|n|[6,n as u64,0]).unwrap_or([3,1,0]);
+        self.last_draw_work=[3,1,0];
         for (unit, tex) in [(0, self.fg_tex), (1, self.bg_tex), (2, self.atlas_tex)] {
             gl::ActiveTexture(gl::TEXTURE0 + unit);
             gl::BindTexture(gl::TEXTURE_2D, tex);
@@ -878,14 +887,26 @@ impl GpuPipeline {
                     gl::Scissor(r[0], grid.height - r[1] - r[3], r[2], r[3]);
                     let count=if self.clipped_cells && instances.is_some() {
                         let range=crate::gpu_cell_quads::clipped_range(cols,rows,grid.width,grid.height,*r).unwrap();
-                        gl::Uniform4i(self.u_cell_range,range[0],range[1],range[2],range[3]);
-                        Some(range[2]*range[3])
-                    } else {instances};
+                        let count=range[2]*range[3];
+                        if count==0 {continue;}
+                        // A large clip draws its pixels from the fullscreen
+                        // triangle under this scissor: the same reference
+                        // mapping, without one quad per cell.
+                        if crate::gpu_cell_quads::use_instances(Some(count)) {
+                            gl::Uniform4i(self.u_cell_range,range[0],range[1],range[2],range[3]);
+                            Some(count)
+                        } else {None}
+                    } else {instances.filter(|n|crate::gpu_cell_quads::use_instances(Some(*n)))};
+                    if self.instanced_cells {self.set_cells_mode(&mut mode,count.is_some());}
                     self.draw_cells(count);
                 }
                 gl::Disable(gl::SCISSOR_TEST);
             }
-            None => self.draw_cells(instances),
+            // A whole-surface draw is a dense redraw: always the triangle.
+            None => {
+                if self.instanced_cells {self.set_cells_mode(&mut mode,false);}
+                self.draw_cells(None);
+            }
         }
         gl::BindVertexArray(0);
         gl::ActiveTexture(gl::TEXTURE0);

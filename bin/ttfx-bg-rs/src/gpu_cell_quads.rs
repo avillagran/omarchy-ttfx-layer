@@ -21,6 +21,20 @@ pub fn clipped_range(cols:i32,rows:i32,width:i32,height:i32,clip:[i32;4])->Optio
     let(y,ny)=axis(rows,height,clip[1],clip[3]);
     Some([x,y,nx,ny])
 }
+/// Most instanced cells one draw call may emit. Per-cell quads skip the
+/// fragment shader's cell search, which wins on small dirty clips (an Intel
+/// Iris 237x61 grid repainting a few tiles). A dense grid redrawn whole is the
+/// opposite: 936x279 cells are 261k quads, 1.57M vertices a frame, which floods
+/// the tiler of a tile-based GPU (Apple AGX) and costs vertex work on every
+/// vendor. Past this many cells the fullscreen triangle under the scissor
+/// draws the same pixels from 3 vertices.
+pub const MAX_INSTANCES_PER_DRAW:i32=4096;
+/// Whether a draw of `count` instanced cells should use per-cell quads
+/// (`true`) or the 3-vertex fullscreen triangle under the scissor (`false`).
+/// `None` (unsafe geometry) always takes the triangle.
+pub fn use_instances(count:Option<i32>)->bool {
+    count.is_some_and(|n|n<=MAX_INSTANCES_PER_DRAW)
+}
 pub const VERTEX:&str=r#"
 uniform vec2 u_size;
 uniform vec2 u_grid;
@@ -85,6 +99,22 @@ mod tests {
         }
         assert_eq!(clipped_range(237,61,2560,1600,[0,0,2560,1600]),Some([0,0,237,61]));
         assert_eq!(clipped_range(237,61,2560,1600,[2560,0,1,1]).unwrap()[2],0);
+    }
+    #[test]
+    fn dense_grids_take_the_fullscreen_triangle_and_small_clips_keep_quads() {
+        // The M2 at auto+4: one full-grid draw is 261,144 cells.
+        let full=clipped_range(936,279,3456,2234,[0,0,3456,2234]).unwrap();
+        assert_eq!(full[2]*full[3],261_144);
+        assert!(!use_instances(Some(full[2]*full[3])));
+        // Intel Iris 237x61: a few dirty tiles stay instanced.
+        let tile=clipped_range(237,61,2560,1600,[0,0,8*2560/237+1,8*1600/61+1]).unwrap();
+        assert!(tile[2]*tile[3]<=MAX_INSTANCES_PER_DRAW);
+        assert!(use_instances(Some(tile[2]*tile[3])));
+        assert!(use_instances(Some(MAX_INSTANCES_PER_DRAW)));
+        assert!(!use_instances(Some(MAX_INSTANCES_PER_DRAW+1)));
+        assert!(!use_instances(None));
+        // A whole 40x20 grid is small enough either way.
+        assert!(use_instances(instance_count(40,20,400,200)));
     }
     #[test]
     fn integer_cell_bounds_partition_pixels_without_holes_or_overlap() {

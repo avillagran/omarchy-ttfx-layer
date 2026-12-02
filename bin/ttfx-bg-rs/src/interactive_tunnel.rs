@@ -195,6 +195,7 @@ impl Tunnel {
             Some(r) if r.fits(cols, rows) => r,
             _ => Raster::new(cols, rows),
         };
+        raster.set_mask(crate::occlusion::current_mask(cols, rows));
         let spacing = 1.8;
         let phase = self.travel % spacing;
         // More than 20 true perspective cross-sections, connected by longitudinal rails.
@@ -542,6 +543,9 @@ pub(crate) struct Raster {
     /// One bit per cell drawn this frame. A frame touches a fraction of the
     /// grid, and only that fraction is read back and cleared.
     drawn: Vec<u64>,
+    /// Cells opaque windows hide (see `occlusion::VisibleMask`): writes to
+    /// them are dropped and shaders may skip them. `None` = all visible.
+    mask: Option<std::sync::Arc<crate::occlusion::VisibleMask>>,
 }
 impl Raster {
     pub(crate) fn new(cols: usize, rows: usize) -> Self {
@@ -551,7 +555,30 @@ impl Raster {
             depth: vec![f32::INFINITY; cols * rows],
             marks: vec![Mark::default(); cols * rows],
             drawn: vec![0; (cols * rows).div_ceil(64)],
+            mask: None,
         }
+    }
+    /// Cull the next frames to `mask`'s visible cells; `None`, or a mask for
+    /// another grid, draws everything.
+    pub(crate) fn set_mask(&mut self, mask: Option<std::sync::Arc<crate::occlusion::VisibleMask>>) {
+        self.mask = mask.filter(|m| m.dims() == (self.cols, self.rows));
+    }
+    #[cfg(test)]
+    pub(crate) fn mask(&self) -> Option<&crate::occlusion::VisibleMask> {
+        self.mask.as_deref()
+    }
+    pub(crate) fn shared_mask(&self) -> Option<std::sync::Arc<crate::occlusion::VisibleMask>> {
+        self.mask.clone()
+    }
+    #[inline]
+    fn occluded_index(&self, i: usize) -> bool {
+        self.mask.as_ref().is_some_and(|m| !m.index_visible(i))
+    }
+    /// Whether opaque windows hide the cell, so shading it is wasted. The
+    /// cell must be in range.
+    #[inline]
+    pub(crate) fn occluded(&self, x: usize, y: usize) -> bool {
+        self.occluded_index(y * self.cols + x)
     }
     pub(crate) fn fits(&self, cols: usize, rows: usize) -> bool {
         self.cols == cols && self.rows == rows
@@ -559,7 +586,8 @@ impl Raster {
     /// Whether something nearer than `z` already holds the cell: lets a
     /// costly shader skip what would be thrown away. The cell must be in range.
     pub(crate) fn hidden(&self, x: usize, y: usize, z: f32) -> bool {
-        self.depth[y * self.cols + x] <= z
+        let i = y * self.cols + x;
+        self.depth[i] <= z || self.occluded_index(i)
     }
     /// Hand over the frame and leave the buffers ready for the next one.
     pub(crate) fn recycle(&mut self, out: &mut Vec<DirectCell>) {
@@ -650,7 +678,7 @@ impl Raster {
             return;
         }
         let i = y as usize * self.cols + x as usize;
-        if z < self.depth[i] {
+        if z < self.depth[i] && !self.occluded_index(i) {
             self.depth[i] = z;
             self.drawn[i / 64] |= 1 << (i % 64);
             self.marks[i] = Mark { ch, color };
@@ -707,7 +735,7 @@ impl Raster {
             let x = nearest(start.0 + (end.0 - start.0) * t).min(self.cols - 1);
             let y = nearest(start.1 + (end.1 - start.1) * t).min(self.rows - 1);
             let index = y * self.cols + x;
-            if z < self.depth[index] {
+            if z < self.depth[index] && !self.occluded_index(index) {
                 self.depth[index] = z;
                 self.drawn[index / 64] |= 1 << (index % 64);
                 self.marks[index] = Mark { ch, color };
@@ -754,7 +782,8 @@ pub fn run(
             wakeup.notify()?;
         }
         let cap = crate::max_fps().unwrap_or(60.).clamp(1., 240.);
-        let period = Duration::from_secs_f64(1. / rest.ceiling(begin, point, input.bass, input.treble, crate::occlusion::current_covered(), cap));
+        let over = crate::occlusion::current_cursor_over_window(point);
+        let period = Duration::from_secs_f64(1. / rest.ceiling(begin, point, input.bass, input.treble, crate::occlusion::current_covered(), over, cap));
         if let Some(left) = period.checked_sub(begin.elapsed()) {
             std::thread::sleep(left);
         }
@@ -930,6 +959,46 @@ mod tests {
             r.recycle(&mut out);
             assert!(out.is_empty());
         }
+    }
+
+    #[test]
+    fn a_masked_raster_keeps_exactly_the_visible_cells() {
+        let mut seed = 11u32;
+        let mut next = move |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % n
+        };
+        let (cols, rows) = (97, 41);
+        let mask = std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(cols, rows, &[[0.1, 0.0, 0.3, 0.6], [0.6, 0.5, 0.4, 0.5]], 1));
+        let (mut plain, mut culled) = (Raster::new(cols, rows), Raster::new(cols, rows));
+        culled.set_mask(Some(mask.clone()));
+        assert!(culled.mask().is_some());
+        for frame in 0..10 {
+            for _ in 0..3000 {
+                let (x, y) = (next(cols as u32 + 4) as i32 - 2, next(rows as u32 + 4) as i32 - 2);
+                let (z, ch) = (next(50) as f32, char::from(33 + next(90) as u8));
+                plain.dot(x, y, z, ch, (1, 2, 3));
+                culled.dot(x, y, z, ch, (1, 2, 3));
+                if next(10) == 0 {
+                    let (a, b) = ((next(120) as f32 - 10., next(50) as f32 - 5.), (next(120) as f32 - 10., next(50) as f32 - 5.));
+                    plain.line(a, b, z, (4, 5, 6), true);
+                    culled.line(a, b, z, (4, 5, 6), true);
+                }
+            }
+            for y in 0..rows {
+                for x in 0..cols {
+                    assert_eq!(culled.hidden(x, y, f32::INFINITY), !mask.visible(x, y) || plain.hidden(x, y, f32::INFINITY));
+                }
+            }
+            let (mut a, mut b) = (vec![], vec![]);
+            plain.recycle(&mut a);
+            culled.recycle(&mut b);
+            a.retain(|c| mask.visible(c.x, c.y));
+            assert_eq!(a, b, "frame {frame}");
+        }
+        // A mask for another grid is ignored rather than misread.
+        culled.set_mask(Some(std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(10, 10, &[], 0))));
+        assert!(culled.mask().is_none());
     }
 
     #[test]

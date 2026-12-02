@@ -20,6 +20,7 @@
 use crate::{interactive_matrix::Sound, interactive_tunnel::Raster, neon_scenes::variant};
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::f32::consts::{PI, TAU};
 
 pub(crate) mod cyber;
@@ -72,17 +73,17 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 // ----------------------------------------------------------------- colour
 fn scale(c: Color, k: f32) -> Color {
     (
-        (c.0 as f32 * k).clamp(0., 255.) as u8,
-        (c.1 as f32 * k).clamp(0., 255.) as u8,
-        (c.2 as f32 * k).clamp(0., 255.) as u8,
+        (c.0 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.1 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
 }
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     (
-        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as u8,
-        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as u8,
-        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t) as u8,
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as i32 as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as i32 as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t) as i32 as u8,
     )
 }
 /// Piecewise-linear colour ramp over ascending stops.
@@ -460,6 +461,9 @@ impl Canvas<'_> {
         let cc = dot(oc, oc) - rad * rad;
         for y in y0..=y1 {
             for x in x0..=x1 {
+                if self.r.occluded(x, y) {
+                    continue;
+                }
                 let d = self.cam.ray(x as f32 + 0.5, y as f32 + 0.5);
                 let b = dot(oc, d);
                 let h = b * b - cc;
@@ -780,6 +784,21 @@ fn disk_color(t: f32) -> Color {
 fn kepler(r: f32) -> f32 {
     (GM / (r * r * r)).sqrt() * 0.55
 }
+/// Steps of the disk temperature table over `INNER..OUTER`.
+const TEMP_STEPS: usize = 1024;
+/// `(INNER / r)^0.9`, the disk's temperature at radius `r`, from a table
+/// with linear interpolation: within 3e-6 of `powf` (far below one level of
+/// 255) for a fraction of its cost, on the hottest path of the scene.
+fn disk_temp(r: f32) -> f32 {
+    static TABLE: OnceLock<Box<[f32]>> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..=TEMP_STEPS + 1).map(|i| (INNER / (INNER + (OUTER - INNER) * i as f32 / TEMP_STEPS as f32)).powf(0.9)).collect()
+    });
+    let t = ((r - INNER) * (TEMP_STEPS as f32 / (OUTER - INNER))).clamp(0., TEMP_STEPS as f32);
+    let i = t as usize;
+    let f = t - i as f32;
+    table[i] + (table[i + 1] - table[i]) * f
+}
 impl Horizon {
     fn new() -> Self {
         let mut rng = Rng::new();
@@ -950,7 +969,123 @@ impl Horizon {
             }
         }
     }
+    /// The disk, ray traced per cell over `x0..=x1` by `y0..=y1`: each ray
+    /// runs straight to its closest approach, then leaves bent toward the
+    /// hole, so the far side of the disk rises over the shadow and its
+    /// underside shows beneath. `REFERENCE` keeps the original per-cell
+    /// arithmetic (`Cam::ray`, `powf`, every cell) for equivalence tests.
+    fn disk<const REFERENCE: bool>(&self, cv: &mut Canvas, sound: &Sound, (x0, x1): (usize, usize), (y0, y1): (usize, usize), hd: f32) {
+        let cam = cv.cam;
+        let c = cam.pos;
+        let time = self.time;
+        let glow = 0.8 + self.glow * 0.6 + self.gulp * 0.25;
+        let bend_tail = PI - 2. * RS / B_CRIT;
+        let no_spots = self.spots.is_empty();
+        // A ray is fwd + right·a(x) + up·b(y), normalised: the two terms
+        // are the same for a whole column and a whole row, computed once each
+        // with the very operations `Cam::ray` uses, so rays stay bit-exact.
+        let across: Vec<V> = if REFERENCE { Vec::new() } else {
+            (x0..=x1).map(|x| mul(cam.right, (x as f32 + 0.5 - cam.cx) / (cam.f * cam.aspect))).collect()
+        };
+        let mask = if REFERENCE { None } else { cv.r.shared_mask() };
+        let full = [(x0, x1 + 1)];
+        for y in y0..=y1 {
+            let down = mul(cam.up, (cam.cy - (y as f32 + 0.5)) / cam.f);
+            // Only the cells opaque windows leave on show are traced.
+            let spans: &[(usize, usize)] = match &mask {
+                Some(m) => m.row_spans(y),
+                None => &full,
+            };
+            for &(lo, hi) in spans {
+                for x in lo.max(x0)..hi.min(x1 + 1) {
+                    let d = if REFERENCE {
+                        cam.ray(x as f32 + 0.5, y as f32 + 0.5)
+                    } else {
+                        norm(add(cam.fwd, add(across[x - x0], down)))
+                    };
+                    let tca = -dot(c, d);
+                    let mut hit = None;
+                    if d[1].abs() > 1e-5 {
+                        let t = -c[1] / d[1];
+                        if t > 0. && (tca <= 0. || t <= tca) {
+                            let h = add(c, mul(d, t));
+                            let r = (h[0] * h[0] + h[2] * h[2]).sqrt();
+                            if (INNER..OUTER).contains(&r) {
+                                hit = Some((h, d, t, r));
+                            }
+                        }
+                    }
+                    let mut ring = 0.;
+                    if hit.is_none() && tca > 0. {
+                        let p = add(c, mul(d, tca));
+                        let b = len(p);
+                        if b < B_CRIT {
+                            cv.r.dot(x as i32, y as i32, tca * dot(d, cam.fwd), ' ', (0, 0, 0));
+                            continue;
+                        }
+                        let alpha = 2. * RS / b + bend_tail * (B_CRIT / b).powi(10);
+                        let d2 = norm(add(mul(d, alpha.cos()), mul(p, -alpha.sin() / b)));
+                        if d2[1].abs() > 1e-5 {
+                            let s = -p[1] / d2[1];
+                            if s > 0. {
+                                let h = add(p, mul(d2, s));
+                                let r = (h[0] * h[0] + h[2] * h[2]).sqrt();
+                                if (INNER..OUTER).contains(&r) {
+                                    hit = Some((h, d2, tca + s, r));
+                                }
+                            }
+                        }
+                        ring = (1. - (b - B_CRIT) / (B_CRIT * 0.09)).max(0.);
+                    }
+                    if let Some((h, dir, path, r)) = hit {
+                        // atan2 is within ±π: one add puts it in [0, τ) without fmod.
+                        let a = h[2].atan2(h[0]);
+                        let a = if a < 0. { a + TAU } else { a };
+                        let temp = if REFERENCE { (INNER / r).powf(0.9) } else { disk_temp(r) };
+                        // Beaming: the side coming toward us burns brighter. The
+                        // angle's cosine and sine are the hit point over its radius.
+                        let approach = -(dir[2] * (h[0] / r) - dir[0] * (h[2] / r));
+                        let doppler = (1. + 0.45 * approach * temp.sqrt()).powi(3);
+                        let u = (a - kepler(r) * time) / TAU * 18.;
+                        let streak = noise2p(r * 2.4, u, 18);
+                        let fine = noise2p(r * 7.5, u * 3., 54);
+                        let tex = 0.35 + 0.8 * streak * streak + 0.35 * fine;
+                        let mut spot = 0.;
+                        for s in self.spots.iter().filter(|_| REFERENCE || !no_spots) {
+                            // Past this radial reach a spot adds under 1e-5.
+                            let radial = (r - s.r).powi(2) / 0.2;
+                            if radial > 12. {
+                                continue;
+                            }
+                            let da = (a - s.a + PI).rem_euclid(TAU) - PI;
+                            spot += s.heat * (-(radial + (da * r).powi(2) / 0.6)).exp();
+                        }
+                        let edge = smoothstep(INNER, INNER + 0.2, r) * (1. - smoothstep(OUTER - 2.2, OUTER, r));
+                        let l = ((0.18 + temp * 0.95) * tex * doppler * glow * edge + spot).min(1.8);
+                        if l < 0.04 {
+                            continue;
+                        }
+                        let color = disk_color((temp * 0.9 + spot * 0.3 + approach * 0.08).min(1.));
+                        cv.r.dot(x as i32, y as i32, path * dot(d, cam.fwd), ramp(l * 0.72), scale(color, 0.3 + l * 0.75));
+                    } else if ring > 0. {
+                        let flicker = 0.75 + 0.25 * noise3([x as f32 * 0.3, y as f32 * 0.3, time * 2.]) + sound.treble * 0.3 + self.gulp * 0.6;
+                        let l = ring * flicker;
+                        cv.r.dot(x as i32, y as i32, hd, ramp(l * 0.8), scale((255, 215, 170), 0.3 + l * 0.8));
+                    }
+                }
+            }
+        }
+    }
     fn draw(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with::<false>(cv, sound, gaze);
+    }
+    /// The draw as it was before the per-row rays, the temperature table and
+    /// the visible spans: the oracle the optimised one is held to.
+    #[cfg(test)]
+    fn draw_reference(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with::<true>(cv, sound, gaze);
+    }
+    fn draw_with<const REFERENCE: bool>(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
         // Nearly edge on, so the far side of the disk rises over the shadow;
         // the cursor only adds a touch of parallax, so the camera neither
         // swings round with every move nor falls flat into the plane.
@@ -1014,79 +1149,7 @@ impl Horizon {
         }
         let (x0, x1) = (x0.max(0.) as usize, (x1.max(0.) as usize).min(cv.cols - 1));
         let (y0, y1) = (y0.max(0.) as usize, (y1.max(0.) as usize).min(cv.rows - 1));
-        let c = cam.pos;
-        let time = self.time;
-        let glow = 0.8 + self.glow * 0.6 + self.gulp * 0.25;
-        let bend_tail = PI - 2. * RS / B_CRIT;
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let d = cam.ray(x as f32 + 0.5, y as f32 + 0.5);
-                let tca = -dot(c, d);
-                let mut hit = None;
-                if d[1].abs() > 1e-5 {
-                    let t = -c[1] / d[1];
-                    if t > 0. && (tca <= 0. || t <= tca) {
-                        let h = add(c, mul(d, t));
-                        let r = (h[0] * h[0] + h[2] * h[2]).sqrt();
-                        if (INNER..OUTER).contains(&r) {
-                            hit = Some((h, d, t, r));
-                        }
-                    }
-                }
-                let mut ring = 0.;
-                if hit.is_none() && tca > 0. {
-                    let p = add(c, mul(d, tca));
-                    let b = len(p);
-                    if b < B_CRIT {
-                        cv.r.dot(x as i32, y as i32, tca * dot(d, cam.fwd), ' ', (0, 0, 0));
-                        continue;
-                    }
-                    let alpha = 2. * RS / b + bend_tail * (B_CRIT / b).powi(10);
-                    let d2 = norm(add(mul(d, alpha.cos()), mul(p, -alpha.sin() / b)));
-                    if d2[1].abs() > 1e-5 {
-                        let s = -p[1] / d2[1];
-                        if s > 0. {
-                            let h = add(p, mul(d2, s));
-                            let r = (h[0] * h[0] + h[2] * h[2]).sqrt();
-                            if (INNER..OUTER).contains(&r) {
-                                hit = Some((h, d2, tca + s, r));
-                            }
-                        }
-                    }
-                    ring = (1. - (b - B_CRIT) / (B_CRIT * 0.09)).max(0.);
-                }
-                if let Some((h, dir, path, r)) = hit {
-                    // atan2 is within ±π: one add puts it in [0, τ) without fmod.
-                    let a = h[2].atan2(h[0]);
-                    let a = if a < 0. { a + TAU } else { a };
-                    let temp = (INNER / r).powf(0.9);
-                    // Beaming: the side coming toward us burns brighter. The
-                    // angle's cosine and sine are the hit point over its radius.
-                    let approach = -(dir[2] * (h[0] / r) - dir[0] * (h[2] / r));
-                    let doppler = (1. + 0.45 * approach * temp.sqrt()).powi(3);
-                    let u = (a - kepler(r) * time) / TAU * 18.;
-                    let streak = noise2p(r * 2.4, u, 18);
-                    let fine = noise2p(r * 7.5, u * 3., 54);
-                    let tex = 0.35 + 0.8 * streak * streak + 0.35 * fine;
-                    let mut spot = 0.;
-                    for s in &self.spots {
-                        let da = (a - s.a + PI).rem_euclid(TAU) - PI;
-                        spot += s.heat * (-((r - s.r).powi(2) / 0.2 + (da * r).powi(2) / 0.6)).exp();
-                    }
-                    let edge = smoothstep(INNER, INNER + 0.2, r) * (1. - smoothstep(OUTER - 2.2, OUTER, r));
-                    let l = ((0.18 + temp * 0.95) * tex * doppler * glow * edge + spot).min(1.8);
-                    if l < 0.04 {
-                        continue;
-                    }
-                    let color = disk_color((temp * 0.9 + spot * 0.3 + approach * 0.08).min(1.));
-                    cv.r.dot(x as i32, y as i32, path * dot(d, cam.fwd), ramp(l * 0.72), scale(color, 0.3 + l * 0.75));
-                } else if ring > 0. {
-                    let flicker = 0.75 + 0.25 * noise3([x as f32 * 0.3, y as f32 * 0.3, time * 2.]) + sound.treble * 0.3 + self.gulp * 0.6;
-                    let l = ring * flicker;
-                    cv.r.dot(x as i32, y as i32, hd, ramp(l * 0.8), scale((255, 215, 170), 0.3 + l * 0.8));
-                }
-            }
-        }
+        self.disk::<REFERENCE>(cv, sound, (x0, x1), (y0, y1), hd);
         let put = |cv: &mut Canvas, p: V, l: f32, color: Color, ch: char| {
             let v = cam.view(p);
             let Some((sx, sy, z)) = cam.screen(v) else { return };
@@ -1998,11 +2061,45 @@ impl Abyss {
         let mut cache = self.heights.take();
         let heights = cache.refresh(x_lo - 1, z_lo - 1, w, nz + 2, |i, j| floor_h(i as f32 * step, j as f32 * step));
         let columns: Vec<f32> = (0..nx).map(|i| caustic_column((x_lo + i as i32) as f32 * step, t)).collect();
+        // Far off, the lattice is finer than the cells it lands on: from the
+        // first row closer than `GAP` cells to the one before, every other
+        // row and column is enough. On a 2015 MacBook Pro at 60 fps this
+        // took a tenth off the scene's frame, with no change a cell shows.
+        const GAP: f32 = 1.5;
+        let gap = GAP;
+        let mid = nx / 2;
+        let screen_y = |j: usize| {
+            let (x, z) = ((x_lo + mid as i32) as f32 * step, (z_lo + j as i32) as f32 * step);
+            cam.project([x, heights[(j + 1) * w + mid + 1], z]).map(|s| s.1)
+        };
+        let mut far_from = nz;
+        if gap > 0. {
+            let mut last = screen_y(0);
+            for j in 1..nz {
+                let here = screen_y(j);
+                if let (Some(a), Some(b)) = (last, here) {
+                    if (a - b).abs() < gap {
+                        far_from = (j + 1) & !1;
+                        break;
+                    }
+                }
+                last = here;
+            }
+        }
         for j in 0..nz {
+            let far = j >= far_from;
+            if far && j % 2 == 1 {
+                continue;
+            }
+            let stride = if far { 2 } else { 1 };
             let z = (z_lo + j as i32) as f32 * step;
             let wave = caustic_row(z, t);
             row.clear();
             for i in 0..nx {
+                if i % stride != 0 {
+                    row.push(None);
+                    continue;
+                }
                 let x = (x_lo + i as i32) as f32 * step;
                 let at = |di: usize, dj: usize| heights[(j + dj) * w + i + di];
                 let h = at(1, 1);
@@ -2013,11 +2110,13 @@ impl Abyss {
                 row.push(cv.vx(p, [l, lk, bio]));
             }
             if j > 0 {
-                for i in 0..nx - 1 {
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (row_prev[i], row_prev[i + 1], row[i], row[i + 1]) {
+                let mut i = 0;
+                while i + stride < nx {
+                    if let (Some(a), Some(b), Some(c), Some(d)) = (row_prev[i], row_prev[i + stride], row[i], row[i + stride]) {
                         cv.tri(a, b, c, &mut paint);
                         cv.tri(b, d, c, &mut paint);
                     }
+                    i += stride;
                 }
             }
             std::mem::swap(&mut row, &mut row_prev);
@@ -2574,6 +2673,169 @@ mod tests {
                     let one = c.height(k, i as f32 / sub as f32, &loud);
                     assert!((all[k * nx + i] - one).abs() < 1e-4, "row {k} column {i}: {} vs {one}", all[k * nx + i]);
                 }
+            }
+        }
+    }
+    // cargo test --release horizon_draw_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual cost report"]
+    fn horizon_draw_cost() {
+        let (cols, rows) = (936, 279);
+        let mut h = Horizon::new();
+        let loud = Sound { bass: 0.8, treble: 0.4 };
+        let quiet = Sound::default();
+        for i in 0..240 {
+            h.step(1. / 60., if i % 7 < 3 { &loud } else { &quiet }, Some((0.1, 0.2)));
+        }
+        let scene = Deep::Horizon(h);
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        for _ in 0..5 {
+            scene.draw(&mut r, cols, rows, 2.17, &loud, (0.2, -0.1));
+            r.recycle_visible(&mut out);
+        }
+        let n = 60;
+        let Deep::Horizon(h) = &scene else { unreachable!() };
+        let time = |r: &mut Raster, out: &mut Vec<_>, reference: bool| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                let mut cv = Canvas { r: &mut *r, cols, rows, cam };
+                if reference {
+                    h.draw_reference(&mut cv, &loud, (0.2, -0.1));
+                } else {
+                    h.draw(&mut cv, &loud, (0.2, -0.1));
+                }
+                r.recycle_visible(out);
+            }
+            t.elapsed().as_secs_f64() * 1e3 / n as f64
+        };
+        let before = time(&mut r, &mut out, true);
+        let cells_before = out.len();
+        let full = time(&mut r, &mut out, false);
+        let cells_full = out.len();
+        // 70% of the output under opaque windows: one window over the left
+        // 70%, the right 30% on show.
+        r.set_mask(Some(std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(cols, rows, &[[0.7, 0., 0.3, 1.]], crate::occlusion::MASK_MARGIN))));
+        let right = time(&mut r, &mut out, false);
+        let cells_right = out.len();
+        // The same share, the window over the centre of the disk.
+        r.set_mask(Some(std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(cols, rows, &[[0., 0., 0.15, 1.], [0.85, 0., 0.15, 1.]], crate::occlusion::MASK_MARGIN))));
+        let centre = time(&mut r, &mut out, false);
+        let cells_centre = out.len();
+        r.set_mask(Some(std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(cols, rows, &[], 1))));
+        let covered = time(&mut r, &mut out, false);
+        eprintln!("HORIZON {cols}x{rows} before (reference): {before:.3} ms/frame, {cells_before} cells");
+        eprintln!("HORIZON {cols}x{rows} after, full:          {full:.3} ms/frame, {cells_full} cells");
+        eprintln!("HORIZON {cols}x{rows} after, 70% occluded (window left):   {right:.3} ms/frame, {cells_right} cells");
+        eprintln!("HORIZON {cols}x{rows} after, 70% occluded (window centre): {centre:.3} ms/frame, {cells_centre} cells");
+        eprintln!("HORIZON {cols}x{rows} after, fully covered: {covered:.3} ms/frame");
+    }
+
+    fn horizon_with_spots(spots: bool) -> Horizon {
+        let mut h = Horizon::new();
+        h.rng = Rng(12345);
+        h.time = 1234.5;
+        h.drift = 0.7;
+        let loud = Sound { bass: 0.8, treble: 0.4 };
+        let quiet = Sound::default();
+        for i in 0..240 {
+            h.step(1. / 60., if spots && i % 7 < 3 { &loud } else { &quiet }, Some((0.1, 0.2)));
+        }
+        if !spots {
+            h.spots.clear();
+        } else {
+            assert!(!h.spots.is_empty());
+        }
+        h
+    }
+
+    #[test]
+    fn the_optimised_horizon_draws_what_the_reference_draws() {
+        for spots in [false, true] {
+            let h = horizon_with_spots(spots);
+            for (cols, rows, gaze) in [(936, 279, (0.2, -0.1)), (240, 68, (-0.6, 0.4)), (17, 13, (0., 0.)), (311, 97, (0.9, 0.9))] {
+                let sound = Sound { bass: 0.3, treble: 0.6 };
+                let draw = |reference: bool| {
+                    let mut r = Raster::new(cols, rows);
+                    let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                    let mut cv = Canvas { r: &mut r, cols, rows, cam };
+                    if reference {
+                        h.draw_reference(&mut cv, &sound, gaze);
+                    } else {
+                        h.draw(&mut cv, &sound, gaze);
+                    }
+                    let mut out = vec![];
+                    r.recycle(&mut out);
+                    out
+                };
+                let (want, got) = (draw(true), draw(false));
+                // Rays are bit-exact; only the temperature table (within 3e-6)
+                // may tip a cell over a glyph or colour step, very rarely.
+                let at = |v: &[crate::asm_direct_bridge::DirectCell]| v.iter().map(|c| ((c.x, c.y), c.clone())).collect::<std::collections::HashMap<_, _>>();
+                let (w, g) = (at(&want), at(&got));
+                let mut differ = 0;
+                for (k, a) in &w {
+                    match g.get(k) {
+                        Some(b) if a.ch == b.ch => {
+                            let d = |p: u8, q: u8| (p as i32 - q as i32).abs();
+                            let worst = d(a.color.0, b.color.0).max(d(a.color.1, b.color.1)).max(d(a.color.2, b.color.2));
+                            assert!(worst <= 1, "{cols}x{rows} {k:?}: {:?} vs {:?}", a.color, b.color);
+                            differ += (worst > 0) as usize;
+                        }
+                        _ => differ += 1,
+                    }
+                }
+                differ += g.keys().filter(|k| !w.contains_key(k)).count();
+                eprintln!("HORIZON_EQUIV {cols}x{rows} spots {spots}: {differ} of {} cells differ", want.len());
+                assert!(differ * 500 <= want.len().max(1), "{cols}x{rows} spots {spots}: {differ} of {} cells differ", want.len());
+                assert!(want.len() > cols * rows / 50, "{cols}x{rows}: the disk shows ({} cells)", want.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_disk_temperature_table_follows_powf() {
+        let mut worst = 0f32;
+        for i in 0..=100_000 {
+            let r = INNER + (OUTER - INNER) * i as f32 / 100_000.;
+            worst = worst.max((disk_temp(r) - (INNER / r).powf(0.9)).abs());
+        }
+        assert!(worst < 3e-6, "{worst}");
+        // Clamped at both ends rather than read out of bounds.
+        assert_eq!(disk_temp(INNER - 1.), disk_temp(INNER));
+        assert!(disk_temp(OUTER + 5.).is_finite());
+    }
+
+    #[test]
+    fn every_scene_culled_by_a_mask_keeps_exactly_its_visible_cells() {
+        use crate::occlusion::VisibleMask;
+        let (cols, rows) = (240, 68);
+        let masks = [
+            VisibleMask::from_rects(cols, rows, &[[0.7, 0., 0.3, 1.]], 1),
+            VisibleMask::from_rects(cols, rows, &[[0., 0., 0.15, 1.], [0.85, 0., 0.15, 1.], [0.3, 0.4, 0.2, 0.1]], 1),
+            VisibleMask::from_rects(cols, rows, &[], 1),
+        ];
+        for which in [Which::Horizon, Which::Supernova, Which::Solar, Which::Abyss, Which::Canyon, Which::City, Which::Grid, Which::Silicon] {
+            let mut scene = Deep::new(which);
+            let loud = Sound { bass: 0.7, treble: 0.5 };
+            for _ in 0..60 {
+                scene.step(1. / 30., &loud, Some((0.3, -0.2)), (0.3, -0.2));
+            }
+            let draw = |mask: Option<&VisibleMask>| {
+                let mut r = Raster::new(cols, rows);
+                r.set_mask(mask.map(|m| std::sync::Arc::new(m.clone())));
+                scene.draw(&mut r, cols, rows, 2.0, &loud, (0.3, -0.2));
+                let mut out = vec![];
+                r.recycle(&mut out);
+                out
+            };
+            let plain = draw(None);
+            assert_eq!(plain, draw(None), "{which:?} draws the same twice");
+            for mask in &masks {
+                let mut want = plain.clone();
+                want.retain(|c| mask.visible(c.x, c.y));
+                assert_eq!(draw(Some(mask)), want, "{which:?}");
             }
         }
     }

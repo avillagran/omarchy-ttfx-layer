@@ -6,6 +6,13 @@
 //! its wl_surface: it redraws the frame with the GPU pipeline and reports only
 //! the changed rectangles through eglSwapBuffersWithDamage. The surface is also
 //! marked opaque so the compositor can skip what lies beneath it.
+//!
+//! With the `omarchy-hyprland-ambient` plugin, the parts of the output opaque
+//! windows hide are neither drawn nor reported: every clip and damage
+//! rectangle is intersected with the opaque-visible region, a fully covered
+//! output skips drawing and presenting altogether, and whenever that region
+//! changes (a window moves away) the whole visible region is repainted on
+//! every back buffer, so nothing stale or black is ever revealed.
 use std::ffi::{c_char, c_void, CString};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -454,6 +461,20 @@ pub fn run(
         bail!("output {:?} not found", spec.output);
     }
 
+    // Which output's opaque-visible region culls this layer: the one asked
+    // for, or the only one there is. Overlay layers (screensavers) sit above
+    // every window, so windows never occlude them.
+    let connector = (!spec.overlay).then(|| {
+        spec.output.clone().or_else(|| match state.outputs.as_slice() {
+            [(_, info)] => info.name.clone(),
+            _ => None,
+        })
+    }).flatten();
+    if connector.is_some() {
+        crate::occlusion::start();
+    }
+    let mut cull = Cull::default();
+
     let surface = compositor.create_surface(&qh, ());
     let layer = layer_shell.get_layer_surface(
         &surface,
@@ -564,6 +585,26 @@ pub fn run(
                     }
                 }
 
+                // What opaque windows leave on show; a new region repaints all of it.
+                let view = connector.as_deref().and_then(crate::occlusion::view_of);
+                if cull.observe(view.as_ref().map(|v| v.rects_gen)) {
+                    history.clear();
+                    dirty = true;
+                }
+                let shown: Option<Vec<[i32; 4]>> = view.as_ref().and_then(|v| v.opaque_visible_rects.as_ref()).map(|rects| {
+                    // The producers' margin, in this buffer's pixels.
+                    let cells = crate::occlusion::MASK_MARGIN as i32;
+                    let pad = (cells * (buffer.0 + spec.cols as i32 - 1) / spec.cols.max(1) as i32, cells * (buffer.1 + spec.rows as i32 - 1) / spec.rows.max(1) as i32);
+                    visible_px(rects, buffer, pad)
+                });
+                if dirty && !state.frame_pending && shown.as_ref().is_some_and(Vec::is_empty) {
+                    // Opaque windows cover the whole output: nothing to draw
+                    // or present until some of it shows again.
+                    dirty = false;
+                    if let Some(s) = stats.as_mut() {
+                        s.culled += 1;
+                    }
+                }
                 if dirty && !state.frame_pending {
                     if let Some(pipeline) = pipeline.as_mut() {
                         dirty = false;
@@ -586,9 +627,11 @@ pub fn run(
                         let tiles = grid.damage_tiles();
                         let damage = tiles.as_ref().map(|t| grid.tiles_to_rects(t));
                         let t2 = std::time::Instant::now();
-                        if damage.as_ref().is_none_or(|rects| !rects.is_empty()) {
+                        let reveal = cull.reveal;
+                        if reveal || damage.as_ref().is_none_or(|rects| !rects.is_empty()) {
                             // What the compositor is told to repaint; None = everything.
                             let report: Option<Vec<[i32; 4]>> = match (policy, &damage) {
+                                _ if reveal => None,
                                 (DamagePolicy::Full, _) | (_, None) => None,
                                 (DamagePolicy::Min, Some(_)) => Some(vec![[0, 0, 1, 1]]),
                                 (DamagePolicy::Rects(max), Some(rects)) => {
@@ -597,6 +640,28 @@ pub fn run(
                                     Some(rects)
                                 }
                             };
+                            // Hidden pixels are not news to the compositor. When
+                            // opaque windows punch a hole in the middle, the
+                            // visible border splits into up to 4 strips; allow
+                            // enough rects (up to Hyprland's 8-rect damage limit)
+                            // so coalescing never bridges back across the hole.
+                            let max_report = shown.as_ref().map_or(0, Vec::len).clamp(0, 8);
+                            let report = restrict(report, shown.as_deref()).map(|mut rects| {
+                                if let DamagePolicy::Rects(max) = policy {
+                                    crate::gpu_grid::coalesce_rects(&mut rects, max.max(max_report));
+                                }
+                                rects
+                            });
+                            // Nothing that shows changed: no draw, no swap. The
+                            // back buffers stay as they were, and the history
+                            // with them; revealing what changed meanwhile bumps
+                            // the generation and repaints all that shows.
+                            if report.as_ref().is_some_and(Vec::is_empty) {
+                                if let Some(s) = stats.as_mut() {
+                                    s.culled += 1;
+                                }
+                                continue;
+                            }
                             surface.frame(&qh, ());
                             state.frame_pending = true;
                             unsafe {
@@ -623,19 +688,31 @@ pub fn run(
                                     _ => None,
                                 };
                                 let clip = if bench_full_clip { None } else { clip };
-                                // Every clip rectangle is its own draw call. Once they
-                                // cover most of the surface, one full draw is cheaper than
-                                // the calls, and repainting unchanged cells changes nothing.
+                                // Every clip rectangle is its own draw call. Once there
+                                // are many scattered tiles (e.g. twinkling stars across a
+                                // dense grid) or they cover most of the surface, one full
+                                // 3-vertex draw is far cheaper than dozens of scissor
+                                // calls, especially on TBDR GPUs like Apple AGX.
+                                const MAX_CLIP_RECTS: usize = 8;
                                 let clip = clip.filter(|rects| {
-                                    let covered: i64 = rects.iter().map(|r| r[2] as i64 * r[3] as i64).sum();
-                                    covered * 2 < buffer.0 as i64 * buffer.1 as i64
+                                    rects.len() <= MAX_CLIP_RECTS && {
+                                        let covered: i64 = rects.iter().map(|r| r[2] as i64 * r[3] as i64).sum();
+                                        covered * 2 < buffer.0 as i64 * buffer.1 as i64
+                                    }
                                 });
-                                if bench_draw {
+                                // A new visible region: all of it is repainted.
+                                let clip = if reveal { None } else { clip };
+                                // Only what opaque windows leave on show.
+                                let clip = restrict(clip, shown.as_deref());
+                                if bench_draw && clip.as_ref().is_none_or(|rects| !rects.is_empty()) {
                                     pipeline.draw(&mut grid, true, spec.opaque, clip.as_deref());
                                 }
                                 let t3 = std::time::Instant::now();
                                 let clip_rects = clip.as_ref().map_or(1, Vec::len);
-                                history.push_front(tiles.clone());
+                                // After a reveal the other back buffers are stale
+                                // wherever the region grew: they repaint it whole.
+                                history.push_front(if reveal { None } else { tiles.clone() });
+                                cull.reveal = false;
                                 history.truncate(AGE_HISTORY);
                                 if let Some(p) = state.probe.as_mut() {
                                     p.submitted += 1;
@@ -679,8 +756,9 @@ pub fn run(
                                         let n = s.frames.max(1);
                                         let cpu_now = thread_cpu_us();
                                         eprintln!(
-                                            "wl-stats frames={} fill={}us damage={}us draw={}us swap={}us clip_rects={} sent_rects={} area={:.1}% thread_cpu={}us/frame consume={}us iters/frame={:.1}",
+                                            "wl-stats frames={} culled={} fill={}us damage={}us draw={}us swap={}us clip_rects={} sent_rects={} area={:.1}% thread_cpu={}us/frame consume={}us iters/frame={:.1}",
                                             s.frames,
+                                            s.culled,
                                             s.sums[0] / n as u128,
                                             s.sums[1] / n as u128,
                                             s.sums[2] / n as u128,
@@ -707,7 +785,10 @@ pub fn run(
                     libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: wakeup.fd(), events: libc::POLLIN, revents: 0 },
                 ];
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+                // A region that may change wakes the loop sooner, so what a
+                // window uncovers is repainted promptly even in a still scene.
+                let timeout = if view.as_ref().is_some_and(|v| v.opaque_visible_rects.is_some()) { 100 } else { 500 };
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
                 if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
                     guard.read()?;
                 } else {
@@ -736,6 +817,77 @@ pub fn run(
     surface.destroy();
     let _ = queue.roundtrip(&mut state);
     result
+}
+
+/// Tracks the generation of the opaque-visible region already drawn.
+#[derive(Default)]
+struct Cull {
+    /// `None` until the first frame; the generation last seen after.
+    seen: Option<Option<u64>>,
+    /// The region changed since the last presented frame: repaint all of it
+    /// and mark every other back buffer stale.
+    reveal: bool,
+}
+
+impl Cull {
+    /// Note the current generation (`None` without a region); true when it
+    /// changed, which also arms `reveal`.
+    fn observe(&mut self, gen: Option<u64>) -> bool {
+        if self.seen == Some(gen) {
+            return false;
+        }
+        let first = self.seen.is_none();
+        self.seen = Some(gen);
+        // The first frame is a full draw anyway.
+        if !first {
+            self.reveal = true;
+        }
+        !first
+    }
+}
+
+/// Most rectangles the visible region is drawn and reported with.
+const MAX_VISIBLE_RECTS: usize = 8;
+
+/// Normalised opaque-visible rectangles as top-left based buffer pixels,
+/// grown by `pad` and clipped to the buffer, merged to a few.
+fn visible_px(rects: &[[f32; 4]], buffer: (i32, i32), pad: (i32, i32)) -> Vec<[i32; 4]> {
+    let (w, h) = (buffer.0.max(0), buffer.1.max(0));
+    let mut out: Vec<[i32; 4]> = rects.iter().filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.).filter_map(|r| {
+        let x0 = ((r[0] as f64 * w as f64).floor() as i64 - pad.0 as i64).clamp(0, w as i64) as i32;
+        let y0 = ((r[1] as f64 * h as f64).floor() as i64 - pad.1 as i64).clamp(0, h as i64) as i32;
+        let x1 = (((r[0] + r[2]) as f64 * w as f64).ceil() as i64 + pad.0 as i64).clamp(0, w as i64) as i32;
+        let y1 = (((r[1] + r[3]) as f64 * h as f64).ceil() as i64 + pad.1 as i64).clamp(0, h as i64) as i32;
+        (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+    }).collect();
+    crate::gpu_grid::coalesce_rects(&mut out, MAX_VISIBLE_RECTS);
+    out
+}
+
+/// Pairwise intersections of two rectangle lists (`[x, y, w, h]`).
+fn intersect_rects(a: &[[i32; 4]], b: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    for p in a {
+        for q in b {
+            let (x0, y0) = (p[0].max(q[0]), p[1].max(q[1]));
+            let x1 = (p[0] as i64 + p[2] as i64).min(q[0] as i64 + q[2] as i64);
+            let y1 = (p[1] as i64 + p[3] as i64).min(q[1] as i64 + q[3] as i64);
+            if x1 > x0 as i64 && y1 > y0 as i64 {
+                out.push([x0, y0, (x1 - x0 as i64) as i32, (y1 - y0 as i64) as i32]);
+            }
+        }
+    }
+    out
+}
+
+/// Rectangles (`None` = the whole surface) limited to the visible region
+/// (`None` = all of it shows).
+fn restrict(rects: Option<Vec<[i32; 4]>>, visible: Option<&[[i32; 4]]>) -> Option<Vec<[i32; 4]>> {
+    match (rects, visible) {
+        (rects, None) => rects,
+        (None, Some(v)) => Some(v.to_vec()),
+        (Some(r), Some(v)) => Some(intersect_rects(&r, v)),
+    }
 }
 
 /// What the compositor is told to repaint. Hyprland unions the damage of its
@@ -790,11 +942,13 @@ struct Stats {
     clip_rects: usize,
     sent_rects: usize,
     sent_area: i64,
+    /// Frames skipped because nothing that shows changed.
+    culled: u32,
 }
 
 impl Default for Stats {
     fn default() -> Self {
-        Self { since: std::time::Instant::now(), frames: 0, sums: [0; 4], clip_rects: 0, sent_rects: 0, sent_area: 0, thread_cpu_start: thread_cpu_us(), iterations: 0, consume_us: 0 }
+        Self { since: std::time::Instant::now(), frames: 0, sums: [0; 4], clip_rects: 0, sent_rects: 0, sent_area: 0, culled: 0, thread_cpu_start: thread_cpu_us(), iterations: 0, consume_us: 0 }
     }
 }
 
@@ -810,6 +964,60 @@ mod damage_policy_tests {
         assert_eq!(parse_damage_policy(Some(" 4 ")), DamagePolicy::Rects(4));
         assert_eq!(parse_damage_policy(Some("0")), DamagePolicy::Rects(1));
         assert_eq!(parse_damage_policy(Some("nonsense")), DamagePolicy::Rects(DEFAULT_MAX_DAMAGE_RECTS));
+    }
+}
+
+#[cfg(test)]
+mod cull_tests {
+    use super::*;
+
+    #[test]
+    fn the_visible_region_becomes_padded_buffer_rectangles() {
+        let buffer = (3456, 2234);
+        // The plugin's eDP-1 example: everything below the bar, left of nothing.
+        let v = visible_px(&[[0., 26. / 1117., 1., 888. / 1117.]], buffer, (4, 8));
+        assert_eq!(v, vec![[0, 44, 3456, 1792]]);
+        assert!(visible_px(&[], buffer, (4, 8)).is_empty(), "covered: nothing to draw");
+        assert!(visible_px(&[[0.5, 0.5, 0., 0.2], [f32::NAN, 0., 1., 1.]], buffer, (4, 8)).is_empty());
+        // Padding never leaves the buffer; many rectangles merge to a few.
+        let many: Vec<[f32; 4]> = (0..40).map(|i| [i as f32 / 40., (i % 5) as f32 / 5., 0.01, 0.1]).collect();
+        let v = visible_px(&many, buffer, (4, 8));
+        assert!(v.len() <= MAX_VISIBLE_RECTS);
+        assert!(v.iter().all(|r| r[0] >= 0 && r[1] >= 0 && r[0] + r[2] <= buffer.0 && r[1] + r[3] <= buffer.1));
+        for r in &many {
+            let px = visible_px(&[*r], buffer, (4, 8))[0];
+            assert!(v.iter().any(|o| o[0] <= px[0] && o[1] <= px[1] && o[0] + o[2] >= px[0] + px[2] && o[1] + o[3] >= px[1] + px[3]), "{px:?} lost");
+        }
+    }
+
+    #[test]
+    fn clips_and_damage_keep_only_what_shows() {
+        let visible = vec![[0, 0, 100, 50], [200, 0, 100, 100]];
+        assert_eq!(restrict(None, None), None, "no plugin: the whole surface");
+        assert_eq!(restrict(Some(vec![[1, 2, 3, 4]]), None), Some(vec![[1, 2, 3, 4]]));
+        assert_eq!(restrict(None, Some(&visible)), Some(visible.clone()), "a full redraw is the visible region");
+        assert_eq!(restrict(Some(vec![[50, 40, 200, 20]]), Some(&visible)), Some(vec![[50, 40, 50, 10], [200, 40, 50, 20]]));
+        assert_eq!(restrict(Some(vec![[100, 60, 50, 50]]), Some(&visible)), Some(vec![]), "hidden damage is dropped");
+        assert_eq!(restrict(Some(vec![[0, 0, 10, 10]]), Some(&[])), Some(vec![]));
+        assert_eq!(intersect_rects(&[[i32::MAX - 5, 0, 10, 10]], &[[0, 0, i32::MAX, 5]]), vec![[i32::MAX - 5, 0, 5, 5]]);
+    }
+
+    #[test]
+    fn a_new_region_reveals_once_and_not_on_the_first_frame() {
+        let mut cull = Cull::default();
+        assert!(!cull.observe(None), "the first frame is a full draw anyway");
+        assert!(!cull.reveal);
+        assert!(!cull.observe(None));
+        assert!(cull.observe(Some(3)), "the plugin's region appears");
+        assert!(cull.reveal);
+        cull.reveal = false;
+        assert!(!cull.observe(Some(3)));
+        assert!(!cull.reveal);
+        assert!(cull.observe(Some(4)), "a window moved");
+        assert!(cull.reveal);
+        assert!(cull.observe(None), "the plugin went away: everything shows");
+        let mut late = Cull::default();
+        assert!(!late.observe(Some(9)));
     }
 }
 

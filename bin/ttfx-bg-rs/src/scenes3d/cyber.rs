@@ -118,12 +118,30 @@ fn long_line(cv: &mut Canvas, a: V, b: V, piece: f32, color: impl Fn(f32) -> Opt
 fn fract(x: f32) -> f32 {
     x - flo(x)
 }
-/// e^-x for x >= 0, within about 0.2 %: the fog of every cell.
+/// e^-x for x >= 0: the fog of every cell, from a table within 0.2 % (a
+/// cell's colour moves by less than one level of 255).
+const FADE_STEPS_PER_UNIT: f32 = 256.;
+const FADE_LEN: usize = 4200;
+static FADE: [f32; FADE_LEN + 1] = fade_table();
+const fn fade_table() -> [f32; FADE_LEN + 1] {
+    let mut t = [0f32; FADE_LEN + 1];
+    let mut i = 0;
+    while i <= FADE_LEN {
+        // e^-(i / 256), by repeated halving of the argument and squaring.
+        let x = i as f64 / FADE_STEPS_PER_UNIT as f64 / 1024.;
+        let mut y = 1. - x + x * x / 2. - x * x * x / 6.;
+        let mut k = 0;
+        while k < 10 {
+            y *= y;
+            k += 1;
+        }
+        t[i] = y as f32;
+        i += 1;
+    }
+    t
+}
 fn fade(x: f32) -> f32 {
-    let y = (-x * std::f32::consts::LOG2_E).max(-126.);
-    let i = flo(y);
-    let f = y - i;
-    f32::from_bits(((i as i32 + 127) as u32) << 23) * (1. + f * (0.6565 + f * 0.3435))
+    FADE[((x * FADE_STEPS_PER_UNIT + 0.5) as usize).min(FADE_LEN)]
 }
 
 /// Value noise in [0, 1) on a plane: half the lookups of `noise3`.

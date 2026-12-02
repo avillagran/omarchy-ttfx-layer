@@ -137,17 +137,17 @@ impl Kind {
 }
 fn scale(c: Color, k: f32) -> Color {
     (
-        (c.0 as f32 * k).clamp(0., 255.) as u8,
-        (c.1 as f32 * k).clamp(0., 255.) as u8,
-        (c.2 as f32 * k).clamp(0., 255.) as u8,
+        (c.0 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.1 as f32 * k).clamp(0., 255.) as i32 as u8,
+        (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
 }
 fn mix(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0., 1.);
     (
-        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as u8,
-        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as u8,
-        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t) as u8,
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as i32 as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as i32 as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t) as i32 as u8,
     )
 }
 /// Cheap stateless noise in [0,1), continuous enough for terrain and clouds.
@@ -2910,10 +2910,12 @@ impl Showcase {
         self.size.set(Some((cols, rows, aspect)));
         // The depth and cell buffers are about a megabyte: reuse them.
         let mut slot = self.raster.borrow_mut();
-        let r = match slot.take() {
+        let mut r = match slot.take() {
             Some(r) if r.fits(cols, rows) => r,
             _ => Raster::new(cols, rows),
         };
+        // Cells opaque windows hide are neither shaded nor sent.
+        r.set_mask(crate::occlusion::current_mask(cols, rows));
         let r = slot.insert(r);
         self.paint(r, cols, rows, aspect);
         // Blank black cells only hid what was behind them; on screen they
@@ -3116,6 +3118,39 @@ mod tests {
                     assert_ne!(a, b, "{name}");
                     assert!(b.len() > 100, "{name}: {}", b.len());
                 }
+            }
+        }
+    }
+    #[test]
+    fn every_showcase_culled_by_a_mask_keeps_exactly_its_visible_cells() {
+        use crate::occlusion::VisibleMask;
+        let (cols, rows, aspect) = (240, 70, 1.75);
+        let masks = [
+            VisibleMask::from_rects(cols, rows, &[[0.7, 0., 0.3, 1.]], 1),
+            VisibleMask::from_rects(cols, rows, &[[0., 0., 0.2, 1.], [0.8, 0.1, 0.2, 0.5], [0.3, 0.6, 0.3, 0.2]], 1),
+            VisibleMask::from_rects(cols, rows, &[], 1),
+        ];
+        for name in Kind::ALL {
+            let mut s = Showcase::new(Kind::parse(name).unwrap());
+            let mut out = vec![];
+            s.draw(cols, rows, aspect, &mut out);
+            for _ in 0..45 {
+                s.step(0.05, Some((0.7, 0.3)), Sound { bass: 0.6, treble: 0.5 });
+            }
+            let paint = |mask: Option<&VisibleMask>| {
+                let mut r = Raster::new(cols, rows);
+                r.set_mask(mask.map(|m| std::sync::Arc::new(m.clone())));
+                s.paint(&mut r, cols, rows, aspect);
+                let mut cells = vec![];
+                r.recycle_visible(&mut cells);
+                cells
+            };
+            let plain = paint(None);
+            assert_eq!(plain, paint(None), "{name} paints the same twice");
+            for mask in &masks {
+                let mut want = plain.clone();
+                want.retain(|c| mask.visible(c.x, c.y));
+                assert_eq!(paint(Some(mask)), want, "{name}");
             }
         }
     }

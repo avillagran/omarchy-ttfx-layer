@@ -457,3 +457,46 @@ fn partial_uploads_keep_cell_textures_exact(){unsafe{
         assert!(partial>20&&partial<sent);
     }
 }}
+
+/// A dense grid (the M2's auto+4 density on a 2560x1600 surface) redrawn
+/// whole or through a large clip takes the 3-vertex fullscreen triangle, a
+/// small clip keeps per-cell quads, and every pixel equals the reference.
+#[test]
+#[ignore="dense-grid TBDR route: fullscreen triangle above the instance limit, exact pixels"]
+fn dense_grids_draw_from_the_fullscreen_triangle_with_identical_pixels(){unsafe{
+    let _context=Sandbox::new();
+    let(cols,rows,w,h)=(936usize,279usize,2560,1600);
+    let cells:Vec<DirectCell>=(0..cols*rows).filter(|i|i%3!=1).map(|i|DirectCell{
+        x:i%cols,y:i/cols,ch:['A','█','あ','.','M'][i%5],color:((i%251)as u8,(i%97)as u8,200),
+        background:if i%4==0{Some((20,40,(i%200)as u8))}else{None},attrs:[0,1,4][i%3],
+    }).collect();
+    let small=[[w/2,h/2,9,9]];
+    let large=[[0,0,w*3/4,h*3/4]];
+    let mut images=vec![];
+    for profile in [RenderProfile::Reference,RenderProfile::Clipped] {
+        let mut pipeline=GpuPipeline::with_profile(true,profile).unwrap();
+        let mut grid=GpuGrid::with_profile(cols,rows,8.,profile);grid.set_size(w,h,1.);
+        gl::Viewport(0,0,w,h);gl::ClearColor(0.13,0.21,0.34,0.55);gl::Clear(gl::COLOR_BUFFER_BIT);
+        let mut shots=vec![];
+        for (step,clip) in [None,Some(&large[..]),Some(&small[..])].into_iter().enumerate() {
+            let mut frame=cells.clone();
+            for c in frame.iter_mut().skip(step).step_by(7) {c.color=(255,step as u8*80,9);}
+            grid.fill(&frame).unwrap();let _=grid.damage_tiles();
+            pipeline.draw(&mut grid,true,step!=1,clip);
+            assert_eq!(gl::GetError(),gl::NO_ERROR);
+            if profile==RenderProfile::Clipped {
+                let [verts,instances,calls]=pipeline.last_draw_work();
+                match step {
+                    // 261k cells whole, ~147k under the large clip: 3 vertices each.
+                    0|1=>{assert_eq!((verts,instances,calls),(3,1,1),"step {step}");assert_eq!(pipeline.last_draw_totals(),[1,3]);}
+                    _=>{assert_eq!(verts,6);assert!(instances>0&&instances<=crate::gpu_cell_quads::MAX_INSTANCES_PER_DRAW as u64);}
+                }
+            }
+            let mut pixels=vec![0;w as usize*h as usize*4];
+            gl::ReadPixels(0,0,w,h,gl::RGBA,gl::UNSIGNED_BYTE,pixels.as_mut_ptr().cast());
+            shots.push(pixels);
+        }
+        images.push(shots);
+    }
+    assert_pixels_equal(&images[0],&images[1],"dense grid triangle vs reference");
+}}
