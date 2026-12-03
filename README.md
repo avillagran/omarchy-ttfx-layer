@@ -39,6 +39,22 @@ to what is playing.
 `omarchy-ttfx-layer capabilities: text-file-v1 standalone-config-v1`, which is
 how omarchy-ambient recognises a build it can use.
 
+## Performance
+
+Measured on Apple M2 (`3456×2234@120Hz`, scale 2, `event-horizon --fps 120 --resolution auto+4`, `936×279` grid = 261k cells) and NVIDIA RTX 3070 Ti:
+
+| Stage | GPU Busy (M2 AGX) | GPU Power | Renderer CPU | `fill` / `damage` | Draw Calls / Frame |
+|---|---|---|---|---|---|
+| `0.4.2` baseline (no plugin) | 48–58 % | 7.37 W | 86–90 % | 1,044 / 1,216 µs | 188 (1.57 M verts) |
+| `0.5.0` Wave 1 (3-vert TBDR + occlusion + plugin v1) | 41.1 % | 6.46 W | 55.8 % | 176 / 42 µs | 1–4 (3 verts each) |
+| `0.5.0` Wave 2 (**GLES 3.0 Event Horizon** + spatial blur + TBDR) | **30.7 %** (−47 %) | **4.50 W** (−2.9 W) | **12.2 %** (7.4× less) | **86 / 79 µs** | 4 visible strips |
+| Covered (`visible < 5 %` with `omarchy-hyprland-ambient`) | idle | idle | **0.0 %** (`SIGSTOP`) | — | 0 |
+
+Cross-vendor highlights (pure GLES 3.0 / GL 3.3 core, zero vendor lock-in):
+- **Event Horizon on GPU** (two-pass per-cell GLES 3.0 shader): CPU drops from **8.39 ms → 0.19 ms** (44× faster at `936×279`, 99.94 % identical pixels, **57.7 dB PSNR**; 26 µs GPU on RTX 3070 Ti) with automatic CPU fallback.
+- **TBDR + dense-grid efficiency**: 3-vertex fullscreen triangle under `glScissor` for dense/wide draws (preserving instanced quads for small Intel Iris clips ≤ 4,096 cells), `glInvalidateFramebuffer` on GLES full opaque draws, zero-alloc `tiles_to_rects`, skipped empty `bg` planes, and row-clipped texture uploads.
+- **GPU metering on all four vendors**: Intel (`rc6_residency_ms`), AMD/ATI (`gpu_busy_percent`), Apple Silicon Asahi (`agx_stats` `busy_ns`), and NVIDIA (`libnvidia-ml.so.1` via `dlopen`).
+
 ## Build
 
 The crate is `bin/ttfx-bg-rs`; the binary takes its standalone mode from the
