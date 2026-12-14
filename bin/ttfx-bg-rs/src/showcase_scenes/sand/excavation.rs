@@ -696,111 +696,119 @@ impl Play for Excavation {
         let speed = rows as f32 * 0.55;
         let width = 1.4 * reach;
         let trail = rows as f32 * 0.12;
-        let rings: Vec<(f32, f32)> = self
-            .pings
-            .iter()
-            .map(|&t| {
-                let age = kit.time - t;
-                (age * speed, (1. - age / 2.4).max(0.))
-            })
-            .collect();
+        let mut rings = [(0f32, 0f32); 16];
+        let mut n_rings = 0usize;
+        for &t in self.pings.iter().take(rings.len()) {
+            let age = kit.time - t;
+            rings[n_rings] = (age * speed, (1. - age / 2.4).max(0.));
+            n_rings += 1;
+        }
+        let rings = &rings[..n_rings];
         let everything = (self.reveal / 1.2).min(1.);
         let glow_beat = 0.88 + (kit.time * 1.7).sin() * 0.12 + s.treble * 0.25;
         let shift = self.drift as usize;
         let v = &self.cover.v;
+        let mask = r.shared_mask();
+        let full = [(0, cols)];
         for y in 0..rows {
+            let spans = mask.as_deref().map_or(full.as_slice(), |m| m.row_spans(y));
+            if spans.is_empty() {
+                continue;
+            }
             let row = y * cols;
-            // The ripples drift with the wind: a running index, no division per cell.
-            let mut rx = shift % cols;
-            for x in 0..cols {
-                let i = row + x;
-                let rip = self.ripple[row + rx];
-                rx += 1;
-                if rx == cols {
-                    rx = 0;
-                }
-                let d = v[i];
-                let mut sonar = 0.;
-                if !rings.is_empty() {
-                    let dist = self.radial[i];
-                    for &(rr, st) in &rings {
-                        let e = rr - dist;
-                        if e > -width && e < trail {
-                            sonar += st * if e < 0. { 1. + e / width } else { 1. - e / trail };
+            for &(x0, x1) in spans {
+                // The ripples drift with the wind: a running index, no division per cell.
+                let mut rx = (shift + x0) % cols;
+                for x in x0..x1 {
+                    let i = row + x;
+                    let rip = self.ripple[row + rx];
+                    rx += 1;
+                    if rx == cols {
+                        rx = 0;
+                    }
+                    let d = v[i];
+                    let mut sonar = 0.;
+                    if !rings.is_empty() {
+                        let dist = self.radial[i];
+                        for &(rr, st) in rings {
+                            let e = rr - dist;
+                            if e > -width && e < trail {
+                                sonar += st * if e < 0. { 1. + e / width } else { 1. - e / trail };
+                            }
                         }
                     }
-                }
-                let sonar = sonar.min(1.);
-                let (xi, yi) = (x as i32, y as i32);
-                let g = self.grain[i];
-                if self.etched[i] {
-                    // The groove a grain left: a dark cut in the stone, or
-                    // a dip in the sand over it. The grains at home cover it.
-                    let t = (1. - d).clamp(0., 1.);
-                    let ch = if d < 0.5 { '▓' } else { '▒' };
-                    r.dot(xi, yi, 4., ch, mix(scale(SAND, 0.4), (40, 34, 28), t));
-                    continue;
-                }
-                let b = self.bed[i];
-                if b.ch != '\0' {
-                    // The tablet's stone shows through more sand than a relic does.
-                    let edge = if b.owner == TABLET { 0.75 } else { 0.6 };
-                    let vis = ((edge - d) / 0.4).clamp(0., 1.);
-                    if vis > 0. && g < vis * 1.3 {
-                        r.dot(xi, yi, 5., b.ch, scale(b.color, (0.3 + 0.7 * vis) * (1. + sonar * 0.3)));
+                    let sonar = sonar.min(1.);
+                    let (xi, yi) = (x as i32, y as i32);
+                    let g = self.grain[i];
+                    if self.etched[i] {
+                        // The groove a grain left: a dark cut in the stone, or
+                        // a dip in the sand over it. The grains at home cover it.
+                        let t = (1. - d).clamp(0., 1.);
+                        let ch = if d < 0.5 { '▓' } else { '▒' };
+                        r.dot(xi, yi, 4., ch, mix(scale(SAND, 0.4), (40, 34, 28), t));
                         continue;
                     }
-                    let seen = if b.owner == TABLET { 0. } else { (sonar + everything).min(1.) };
-                    if seen > 0.05 {
-                        r.dot(xi, yi, 5., '▒', scale(SONAR, 0.15 + seen * 0.6));
+                    let b = self.bed[i];
+                    if b.ch != '\0' {
+                        // The tablet's stone shows through more sand than a relic does.
+                        let edge = if b.owner == TABLET { 0.75 } else { 0.6 };
+                        let vis = ((edge - d) / 0.4).clamp(0., 1.);
+                        if vis > 0. && g < vis * 1.3 {
+                            r.dot(xi, yi, 5., b.ch, scale(b.color, (0.3 + 0.7 * vis) * (1. + sonar * 0.3)));
+                            continue;
+                        }
+                        let seen = if b.owner == TABLET { 0. } else { (sonar + everything).min(1.) };
+                        if seen > 0.05 {
+                            r.dot(xi, yi, 5., '▒', scale(SONAR, 0.15 + seen * 0.6));
+                            continue;
+                        }
+                    }
+                    if d < 0.45 {
+                        // Bare ground, or a last few grains on it.
+                        if d >= 0.12 && g < d * 1.5 {
+                            let ch = if g < d * 0.5 { '∙' } else { '·' };
+                            r.dot(xi, yi, 5., ch, mix(scale(SAND, 0.4 + d), SONAR, sonar * 0.5));
+                        } else if g < 0.5 {
+                            // Packed earth, with a pebble here and there.
+                            r.dot(xi, yi, 5., '░', mix(scale(BEDROCK, 0.5 + g * 0.6), SONAR, sonar * 0.5));
+                        } else if g < 0.56 {
+                            r.dot(xi, yi, 5., '•', mix(scale(BEDROCK, 1.3), SONAR, sonar * 0.5));
+                        }
                         continue;
                     }
-                }
-                if d < 0.45 {
-                    // Bare ground, or a last few grains on it.
-                    if d >= 0.12 && g < d * 1.5 {
-                        let ch = if g < d * 0.5 { '∙' } else { '·' };
-                        r.dot(xi, yi, 5., ch, mix(scale(SAND, 0.4 + d), SONAR, sonar * 0.5));
-                    } else if g < 0.5 {
-                        // Packed earth, with a pebble here and there.
-                        r.dot(xi, yi, 5., '░', mix(scale(BEDROCK, 0.5 + g * 0.6), SONAR, sonar * 0.5));
-                    } else if g < 0.56 {
-                        r.dot(xi, yi, 5., '•', mix(scale(BEDROCK, 1.3), SONAR, sonar * 0.5));
+                    let (sx, sy) = if x > 0 && y > 0 && x + 1 < cols && y + 1 < rows {
+                        ((v[i + 1] - v[i - 1]) * 0.5, (v[i + cols] - v[i - cols]) * 0.5)
+                    } else {
+                        (0., 0.)
+                    };
+                    // Lit from the upper left: banks facing it shine, the far side
+                    // falls dark. Shaded blocks read as a surface where dots read
+                    // as lines of text.
+                    let shade = (0.75 - sx * 2.4 - sy * 3.).clamp(0.25, 1.45);
+                    let heap = (d - 1.).max(0.);
+                    // Ripple troughs fall into shadow: gaps that draw the crests out.
+                    if rip < 0.25 && g > 0.6 && heap < 0.1 && sonar < 0.05 {
+                        continue;
                     }
-                    continue;
+                    let ch = if heap > 0.5 {
+                        '▓'
+                    } else if heap > 0.15 || rip > 0.9 {
+                        '▒'
+                    } else if g < 0.03 {
+                        '•'
+                    } else {
+                        '░'
+                    };
+                    let glint = if g < 0.03 { 0.5 + (kit.time * 2.5 + g * 900.).sin() * 0.5 } else { 0. };
+                    // The sand tone and its light in one pass: this runs for most
+                    // of the screen, every frame.
+                    let t = (heap * 1.4 + rip * 0.2 + glint * 0.5).min(1.);
+                    let light = shade * (0.42 + rip * 0.32 + g * 0.16 + glint * 0.4) * (0.55 + 0.45 * d.min(1.));
+                    let lit = |a: u8, b: u8| ((a as f32 + (b as f32 - a as f32) * t) * light).min(255.) as u8;
+                    let tone = (lit(SAND.0, RIDGE.0), lit(SAND.1, RIDGE.1), lit(SAND.2, RIDGE.2));
+                    let color = if sonar > 0. { mix(tone, SONAR, sonar * 0.55) } else { tone };
+                    r.dot(xi, yi, 5., ch, color);
                 }
-                let (sx, sy) = if x > 0 && y > 0 && x + 1 < cols && y + 1 < rows {
-                    ((v[i + 1] - v[i - 1]) * 0.5, (v[i + cols] - v[i - cols]) * 0.5)
-                } else {
-                    (0., 0.)
-                };
-                // Lit from the upper left: banks facing it shine, the far side
-                // falls dark. Shaded blocks read as a surface where dots read
-                // as lines of text.
-                let shade = (0.75 - sx * 2.4 - sy * 3.).clamp(0.25, 1.45);
-                let heap = (d - 1.).max(0.);
-                // Ripple troughs fall into shadow: gaps that draw the crests out.
-                if rip < 0.25 && g > 0.6 && heap < 0.1 && sonar < 0.05 {
-                    continue;
-                }
-                let ch = if heap > 0.5 {
-                    '▓'
-                } else if heap > 0.15 || rip > 0.9 {
-                    '▒'
-                } else if g < 0.03 {
-                    '•'
-                } else {
-                    '░'
-                };
-                let glint = if g < 0.03 { 0.5 + (kit.time * 2.5 + g * 900.).sin() * 0.5 } else { 0. };
-                // The sand tone and its light in one pass: this runs for most
-                // of the screen, every frame.
-                let t = (heap * 1.4 + rip * 0.2 + glint * 0.5).min(1.);
-                let light = shade * (0.42 + rip * 0.32 + g * 0.16 + glint * 0.4) * (0.55 + 0.45 * d.min(1.));
-                let lit = |a: u8, b: u8| ((a as f32 + (b as f32 - a as f32) * t) * light).min(255.) as u8;
-                let tone = (lit(SAND.0, RIDGE.0), lit(SAND.1, RIDGE.1), lit(SAND.2, RIDGE.2));
-                let color = if sonar > 0. { mix(tone, SONAR, sonar * 0.55) } else { tone };
-                r.dot(xi, yi, 5., ch, color);
             }
         }
         for m in &self.motes {

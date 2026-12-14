@@ -95,6 +95,14 @@ impl FrameWakeup {
         Err(self.fail(error))
     }
 
+    /// Wake a consumer blocked in `poll` even after `stop` has been set
+    /// (for shutdown paths where `is_active()` is already false).
+    pub fn wake_raw(&self) {
+        let value = 1u64;
+        // SAFETY: the owned fd remains live, and value supplies eight bytes.
+        let _ = unsafe { libc::write(self.fd(), (&value as *const u64).cast(), 8) };
+    }
+
     /// A single read bounds work per UI dispatch. Writes after this atomic
     /// reset generate another readable event; writes before it are coalesced.
     pub fn drain(&self) -> io::Result<Option<u64>> {

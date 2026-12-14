@@ -43,22 +43,8 @@ fn decodes_borrowed_asm_grid_into_owned_sparse_top_origin_cells() {
     assert_eq!(
         frame,
         vec![
-            DirectCell {
-                x: 1,
-                y: 1,
-                ch: '⚡',
-                color: (0xaa, 0xcc, 0xff),
-                background: None,
-                attrs: 0,
-            },
-            DirectCell {
-                x: 2,
-                y: 0,
-                ch: 'é',
-                color: (0x11, 0x77, 0xaa),
-                background: Some((0xff, 0, 0)),
-                attrs: 16,
-            },
+            DirectCell::new(1, 1, '⚡', (0xaa, 0xcc, 0xff), None, 0),
+            DirectCell::new(2, 0, 'é', (0x11, 0x77, 0xaa), Some((0xff, 0, 0)), 16),
         ]
     );
     let mut context = sink((3, 2));
@@ -102,22 +88,8 @@ fn retains_underlined_and_struck_spaces_without_a_background() {
     assert_eq!(
         frame,
         vec![
-            DirectCell {
-                x: 0,
-                y: 0,
-                ch: ' ',
-                color: (0x10, 0x20, 0x30),
-                background: None,
-                attrs: 4,
-            },
-            DirectCell {
-                x: 1,
-                y: 0,
-                ch: ' ',
-                color: (0x40, 0x50, 0x60),
-                background: None,
-                attrs: 64,
-            },
+            DirectCell::new(0, 0, ' ', (0x10, 0x20, 0x30), None, 4),
+            DirectCell::new(1, 0, ' ', (0x40, 0x50, 0x60), None, 64),
         ]
     );
 }
@@ -151,11 +123,11 @@ fn retains_colored_spaces_and_swaps_reverse_default_colors() {
     };
     assert_eq!(frame.len(), 2);
     assert_eq!(
-        (frame[0].ch, frame[0].background),
+        (frame[0].ch, frame[0].background()),
         (' ', Some((0x12, 0x34, 0x56)))
     );
     assert_eq!(
-        (frame[1].color, frame[1].background, frame[1].attrs),
+        (frame[1].color, frame[1].background(), frame[1].attrs()),
         ((0, 0, 0), Some((0xcc, 0xcc, 0xcc)), 16 | 1 | 2 | 4 | 64)
     );
 }
@@ -174,7 +146,7 @@ fn sink_maps_both_colors_before_publication_without_mutating_baseline() {
     );
     let original = context.snapshot.lock().unwrap()[0].clone();
     assert_eq!(original.color, (0x10, 0x20, 0x30));
-    assert_eq!(original.background, Some((0x40, 0x50, 0x60)));
+    assert_eq!(original.background(), Some((0x40, 0x50, 0x60)));
     context.color_transform = Some(std::rc::Rc::new(|r, g, b| (b, g, r)));
     assert_eq!(
         unsafe { emit_frame(ctx, 1, 1, [handle].as_ptr(), pool.as_ptr()) },
@@ -182,7 +154,7 @@ fn sink_maps_both_colors_before_publication_without_mutating_baseline() {
     );
     let mapped = &context.snapshot.lock().unwrap()[0];
     assert_eq!(mapped.color, (0x30, 0x20, 0x10));
-    assert_eq!(mapped.background, Some((0x60, 0x50, 0x40)));
+    assert_eq!(mapped.background(), Some((0x60, 0x50, 0x40)));
     assert_eq!(context.generation.load(Ordering::Acquire), 2);
     assert_eq!(original.color, (0x10, 0x20, 0x30));
 }
@@ -365,14 +337,7 @@ fn publication_reuses_buffers_without_mutating_visible_or_committing_partial_fra
     let consume = |visible: &mut Vec<DirectCell>, consumed: &Cell<u64>| {
         frame_handoff::consume_latest(&snapshot, &generation, consumed, visible, false)
     };
-    let cell = |x, ch, color, background, attrs| DirectCell {
-        x,
-        y: 0,
-        ch,
-        color,
-        background,
-        attrs,
-    };
+    let cell = |x, ch, color, background, attrs| DirectCell::new(x, 0, ch, color, background, attrs);
     let first = vec![cell(
         0,
         'A',

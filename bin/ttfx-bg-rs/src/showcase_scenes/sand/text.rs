@@ -40,6 +40,7 @@ pub(super) struct SandText {
     pub grains: Vec<Grain>,
     pub font: SandFont,
     shown: Vec<char>,
+    last_hms: Option<(u32, u32, u32)>,
     seconds: bool,
     dense: bool,
     rng: Rng,
@@ -56,6 +57,7 @@ impl SandText {
             grains: vec![],
             font: SandFont::default(),
             shown: vec![],
+            last_hms: None,
             seconds,
             dense,
             rng: Rng(rand::random()),
@@ -63,12 +65,16 @@ impl SandText {
             rest: 2.5,
         }
     }
+    fn clock_key(&self, kit: &Kit) -> (u32, u32, u32) {
+        if self.seconds { kit.hms } else { (kit.hms.0, kit.hms.1, 0) }
+    }
     /// Fit the time to a box of cells, centred in it. Call it on resize.
     pub fn place(&mut self, kit: &Kit, bounds: (i32, i32, usize, usize)) {
         let n = if self.seconds { 8 } else { 5 };
         self.font = face(kit, bounds, n);
         self.grains.clear();
         self.shown = kit.clock(self.seconds).chars().collect();
+        self.last_hms = Some(self.clock_key(kit));
         for (slot, ch) in self.shown.clone().into_iter().enumerate() {
             self.retarget(slot, ch, kit.aspect);
         }
@@ -127,13 +133,17 @@ impl SandText {
     pub fn step(&mut self, kit: &Kit) {
         let (dt, time, aspect) = (kit.dt, kit.time, kit.aspect);
         self.time = time;
-        let text: Vec<char> = kit.clock(self.seconds).chars().collect();
-        for slot in 0..text.len().min(self.shown.len()) {
-            if text[slot] != self.shown[slot] {
-                self.retarget(slot, text[slot], aspect);
+        let key = self.clock_key(kit);
+        if self.last_hms != Some(key) {
+            self.last_hms = Some(key);
+            let text: Vec<char> = kit.clock(self.seconds).chars().collect();
+            for slot in 0..text.len().min(self.shown.len()) {
+                if text[slot] != self.shown[slot] {
+                    self.retarget(slot, text[slot], aspect);
+                }
             }
+            self.shown = text;
         }
-        self.shown = text;
         let reach = kit.reach.max(0.8);
         // The cursor only touches the grains on the path it moved this frame.
         let moved = match (kit.last, kit.cursor) {
@@ -186,30 +196,33 @@ impl SandText {
         // 14% of the way per 60 Hz frame, the same curve at any frame rate.
         let frames = dt * 60.;
         let pull = 1. - 0.86f32.powf(frames);
-        let (w, h) = (kit.cols as f32 - 1., kit.rows as f32 - 1.);
+        let (w, h) = ((kit.cols as f32 - 1.).max(0.), (kit.rows as f32 - 1.).max(0.));
         for (i, g) in self.grains.iter_mut().enumerate() {
             if time < g.loose_until {
                 g.vx *= friction;
                 g.vy *= friction;
-                g.x += g.vx * dt;
-                g.y += g.vy * dt;
+                g.x = (g.x + g.vx * dt).clamp(0., w);
+                g.y = (g.y + g.vy * dt).clamp(0., h);
             } else {
                 g.vx = 0.;
                 g.vy = 0.;
                 let (ex, ey) = (g.home.0 - g.x, g.home.1 - g.y);
-                let d = (ex * ex + ey * ey).sqrt();
-                if d > 0.3 {
+                if ex.abs() < 1e-3 && ey.abs() < 1e-3 && g.x >= 0. && g.x <= w && g.y >= 0. && g.y <= h {
+                    continue;
+                }
+                let d2 = ex * ex + ey * ey;
+                if d2 > 0.09 {
+                    let d = d2.sqrt();
                     // A sideways sway that fades as the grain lands.
                     let sway = (d / 3.).min(1.) * frames;
                     let speed = 0.6 + (i % 7) as f32 * 0.12;
-                    g.x += ex * pull + (time * speed + g.phase).sin() * 0.14 * sway;
-                    g.y += ey * pull + (time * speed * 0.9 + g.phase).sin() * 0.07 * sway;
+                    g.x = (g.x + ex * pull + (time * speed + g.phase).sin() * 0.14 * sway).clamp(0., w);
+                    g.y = (g.y + ey * pull + (time * speed * 0.9 + g.phase).sin() * 0.07 * sway).clamp(0., h);
                 } else {
-                    (g.x, g.y) = g.home;
+                    g.x = g.home.0.clamp(0., w);
+                    g.y = g.home.1.clamp(0., h);
                 }
             }
-            g.x = g.x.clamp(0., w.max(0.));
-            g.y = g.y.clamp(0., h.max(0.));
         }
     }
     /// Throw the grains `hit` picks with the velocity it returns, in cells

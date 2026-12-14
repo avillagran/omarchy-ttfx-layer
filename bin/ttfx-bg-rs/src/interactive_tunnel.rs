@@ -526,12 +526,26 @@ struct Mark {
     ch: char,
     color: (u8, u8, u8),
 }
+/// Initial seed for frame fingerprints so streaming (`Raster::drain`) and
+/// slice (`frame_print`) paths always agree.
+pub(crate) const FRAME_PRINT_SEED: u64 = 0xCBF2_9CE4_8422_2325;
+
 /// One cell of the scene fingerprint, shared with the complete-frame oracle.
+/// Mixes two non-overlapping 64-bit words covering `(x, y, ch)` and
+/// `(color, background, has_bg, attrs/depth)`.
+#[inline]
 pub(crate) fn frame_print_cell(print: u64, c: &DirectCell) -> u64 {
-    let (r, g, b) = c.color;
-    let cell = (c.x as u64) << 44 ^ (c.y as u64) << 32 ^ (c.ch as u64) << 8
-        ^ (r as u64) << 16 ^ (g as u64) << 24 ^ b as u64;
-    (print ^ cell).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+    let (w0, w1) = c.fingerprint_words();
+    let h = (print ^ w0).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    (h ^ w1).wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(31)
+}
+
+/// Finalize a frame fingerprint with the emitted cell count, guaranteeing a
+/// non-zero signature.
+#[inline]
+pub(crate) fn frame_print_finish(print: u64, len: usize) -> u64 {
+    let h = (print ^ (len as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+    if h == 0 { 1 } else { h }
 }
 pub(crate) struct Raster {
     cols: usize,
@@ -546,8 +560,9 @@ pub(crate) struct Raster {
     /// Cells opaque windows hide (see `occlusion::VisibleMask`): writes to
     /// them are dropped and shaders may skip them. `None` = all visible.
     mask: Option<std::sync::Arc<crate::occlusion::VisibleMask>>,
-    /// The next hand-over tags each cell with its depth (`horizon_gpu`).
-    export_depth: bool,
+    /// The next hand-over tags each cell with its depth (`horizon_gpu` / `gpu_scene`)
+    /// using this depth scale (units per world unit).
+    export_depth_scale: Option<f32>,
 }
 impl Raster {
     pub(crate) fn new(cols: usize, rows: usize) -> Self {
@@ -558,13 +573,18 @@ impl Raster {
             marks: vec![Mark::default(); cols * rows],
             drawn: vec![0; (cols * rows).div_ceil(64)],
             mask: None,
-            export_depth: false,
+            export_depth_scale: None,
         }
     }
     /// Tag the cells of the frame being drawn with their view depth, for a
     /// GPU stage that depth tests them against what it draws itself.
     pub(crate) fn export_depth(&mut self) {
-        self.export_depth = true;
+        self.export_depth_scale = Some(crate::horizon_gpu::DEPTH_SCALE);
+    }
+    /// Tag the cells of the frame being drawn with their view depth using a
+    /// scene-specific depth scale (units per world unit).
+    pub(crate) fn export_depth_with_scale(&mut self, scale: f32) {
+        self.export_depth_scale = Some(scale);
     }
     /// Cull the next frames to `mask`'s visible cells; `None`, or a mask for
     /// another grid, draws everything.
@@ -591,63 +611,275 @@ impl Raster {
     pub(crate) fn fits(&self, cols: usize, rows: usize) -> bool {
         self.cols == cols && self.rows == rows
     }
+    /// Precompute the row base offset `y * self.cols`.
+    #[inline]
+    pub(crate) fn row_offset(&self, y: usize) -> usize {
+        y * self.cols
+    }
+    /// Current depth stored at flat cell index `i`.
+    #[inline]
+    pub(crate) fn depth_at(&self, i: usize) -> f32 {
+        self.depth[i]
+    }
     /// Whether something nearer than `z` already holds the cell: lets a
     /// costly shader skip what would be thrown away. The cell must be in range.
     pub(crate) fn hidden(&self, x: usize, y: usize, z: f32) -> bool {
         let i = y * self.cols + x;
         self.depth[i] <= z || self.occluded_index(i)
     }
+    /// Single-pass depth + occlusion check by flat cell index `i`: calls `paint`
+    /// only when visible and writes directly without recomputing `i` or re-checking
+    /// bounds, occlusion, or depth.
+    #[inline]
+    pub(crate) fn dot_if_visible(
+        &mut self,
+        i: usize,
+        z: f32,
+        paint: impl FnOnce() -> Option<(char, (u8, u8, u8))>,
+    ) {
+        if z < self.depth[i] && !self.occluded_index(i) {
+            if let Some((ch, color)) = paint() {
+                self.depth[i] = z;
+                self.drawn[i / 64] |= 1 << (i % 64);
+                self.marks[i] = Mark { ch, color };
+            }
+        }
+    }
+    /// True when this frame is dense enough (>= 6.25% of grid cells drawn,
+    /// matching `GpuGrid`'s dense-diff threshold, and no per-cell Event Horizon
+    /// depth export) to benefit from zero-scatter `CellPlane` handoff instead
+    /// of materializing a `Vec<DirectCell>`.
+    pub(crate) fn is_dense_for_plane(&self) -> bool {
+        if self.export_depth_scale.is_some() {
+            return false;
+        }
+        let total = self.cols * self.rows;
+        if total == 0 {
+            return false;
+        }
+        let drawn_count: usize = self.drawn.iter().map(|w| w.count_ones() as usize).sum();
+        drawn_count >= total / 16
+    }
     /// Hand over the frame and leave the buffers ready for the next one.
     pub(crate) fn recycle(&mut self, out: &mut Vec<DirectCell>) {
-        self.drain::<false>(out, false);
+        self.drain::<false, false>(out);
     }
     /// As `recycle`, less blank black cells: those only hid what was behind
     /// them and are the same pixels as no cell at all.
     pub(crate) fn recycle_visible(&mut self, out: &mut Vec<DirectCell>) {
-        self.drain::<false>(out, true);
+        self.drain::<false, true>(out);
     }
     /// Hand over cells and fingerprint them while they are already in hand.
     /// The ordinary preview draw does not pay for this producer-only pass.
     pub(crate) fn recycle_with_print(&mut self, out: &mut Vec<DirectCell>) -> u64 {
-        self.drain::<true>(out, false)
+        self.drain::<true, false>(out)
     }
-    fn drain<const PRINT: bool>(&mut self, out: &mut Vec<DirectCell>, skip_blank: bool) -> u64 {
+    /// As `recycle_visible`, computing the frame fingerprint in the same pass.
+    pub(crate) fn recycle_visible_with_print(&mut self, out: &mut Vec<DirectCell>) -> u64 {
+        self.drain::<true, true>(out)
+    }
+    /// Drain directly into a packed `CellPlane` (`[r, g, b, glyph_lo]`) and
+    /// compute its fingerprint in one pass, leaving the raster ready for the
+    /// next frame.
+    pub(crate) fn recycle_to_plane_with_print(
+        &mut self,
+        plane: &mut crate::frame_handoff::CellPlane,
+        table: &mut crate::frame_handoff::GlyphTable,
+    ) -> u64 {
+        self.drain_to_plane::<true, false>(plane, table)
+    }
+    /// As `recycle_to_plane_with_print`, skipping blank black cells.
+    pub(crate) fn recycle_visible_to_plane_with_print(
+        &mut self,
+        plane: &mut crate::frame_handoff::CellPlane,
+        table: &mut crate::frame_handoff::GlyphTable,
+    ) -> u64 {
+        self.drain_to_plane::<true, true>(plane, table)
+    }
+    #[cfg(test)]
+    pub(crate) fn recycle_visible_to_plane(
+        &mut self,
+        plane: &mut crate::frame_handoff::CellPlane,
+        table: &mut crate::frame_handoff::GlyphTable,
+    ) {
+        self.drain_to_plane::<false, true>(plane, table);
+    }
+    fn drain_to_plane<const PRINT: bool, const SKIP_BLANK: bool>(
+        &mut self,
+        plane: &mut crate::frame_handoff::CellPlane,
+        table: &mut crate::frame_handoff::GlyphTable,
+    ) -> u64 {
+        use crate::frame_handoff::{
+            plane_print_from_row_digests, row_digest_cell, row_digest_finish, ROW_DIGEST_SEED,
+        };
+        let (cols, rows) = (self.cols, self.rows);
+        let total = cols * rows;
+        let need_fg = total * 4;
+        plane.cols = cols;
+        plane.rows = rows;
+        plane.has_hi = false;
+        if plane.fg.len() != need_fg {
+            plane.fg.resize(need_fg, 0);
+        }
+        if plane.row_digests.len() != rows {
+            plane.row_digests.resize(rows, 0);
+        }
+        let _ = self.export_depth_scale.take();
+        let mut emitted = 0usize;
+        for y in 0..rows {
+            let row_start = y * cols;
+            let row_end = row_start + cols;
+            let mut row_h = ROW_DIGEST_SEED;
+            let mut row_count = 0usize;
+            let mut i = row_start;
+            while i < row_end {
+                let w_idx = i >> 6;
+                let bit_lo = i & 63;
+                let take_bits = (64 - bit_lo).min(row_end - i);
+                let mask: u64 = if take_bits == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << take_bits) - 1) << bit_lo
+                };
+                let mut chunk = self.drawn[w_idx] & mask;
+                self.drawn[w_idx] &= !mask;
+                if chunk == 0 {
+                    plane.fg[i * 4..(i + take_bits) * 4].fill(0);
+                } else if chunk == mask {
+                    // Dense fast path: all cells in this chunk are drawn — straight
+                    // loop with sequential writes and zero trailing_zeros() overhead.
+                    for k in 0..take_bits {
+                        let cell_i = i + k;
+                        self.depth[cell_i] = f32::INFINITY;
+                        let Mark { ch, color } = self.marks[cell_i];
+                        let off = cell_i * 4;
+                        if SKIP_BLANK && ch == ' ' && color == (0, 0, 0) {
+                            plane.fg[off..off + 4].fill(0);
+                            continue;
+                        }
+                        let id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                        plane.fg[off..off + 4].copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
+                        if id >= 256 {
+                            if !plane.has_hi {
+                                if plane.hi.len() != total {
+                                    plane.hi.resize(total, 0);
+                                } else {
+                                    plane.hi.fill(0);
+                                }
+                                plane.has_hi = true;
+                            }
+                            plane.hi[cell_i] = ((id >> 8) as u8) << 1;
+                        }
+                        if id != 0 || color != (0, 0, 0) {
+                            row_h = row_digest_cell(row_h, cell_i - row_start, color.0, color.1, color.2, id);
+                            row_count += 1;
+                        }
+                    }
+                } else {
+                    plane.fg[i * 4..(i + take_bits) * 4].fill(0);
+                    let word_base = w_idx << 6;
+                    while chunk != 0 {
+                        let cell_i = word_base + chunk.trailing_zeros() as usize;
+                        chunk &= chunk - 1;
+                        self.depth[cell_i] = f32::INFINITY;
+                        let Mark { ch, color } = self.marks[cell_i];
+                        if SKIP_BLANK && ch == ' ' && color == (0, 0, 0) {
+                            continue;
+                        }
+                        let id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                        let off = cell_i * 4;
+                        plane.fg[off..off + 4].copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
+                        if id >= 256 {
+                            if !plane.has_hi {
+                                if plane.hi.len() != total {
+                                    plane.hi.resize(total, 0);
+                                } else {
+                                    plane.hi.fill(0);
+                                }
+                                plane.has_hi = true;
+                            }
+                            plane.hi[cell_i] = ((id >> 8) as u8) << 1;
+                        }
+                        if id != 0 || color != (0, 0, 0) {
+                            row_h = row_digest_cell(row_h, cell_i - row_start, color.0, color.1, color.2, id);
+                            row_count += 1;
+                        }
+                    }
+                }
+                i += take_bits;
+            }
+            plane.row_digests[y] = row_digest_finish(row_h, row_count);
+            emitted += row_count;
+        }
+        plane.glyph_epoch = table.epoch();
+        plane.glyph_count = table.len();
+        if PRINT {
+            plane_print_from_row_digests(&plane.row_digests, emitted, table.epoch())
+        } else {
+            0
+        }
+    }
+    fn drain<const PRINT: bool, const SKIP_BLANK: bool>(&mut self, out: &mut Vec<DirectCell>) -> u64 {
         out.clear();
-        let mut print = if PRINT {
-            self.drawn.iter().map(|bits| bits.count_ones() as u64).sum::<u64>() + 1
-        } else { 0 };
+        let mut print = if PRINT { FRAME_PRINT_SEED } else { 0 };
         // Cells come out in order, so the row only ever moves forward: no
         // division per cell.
         let cols = self.cols.max(1);
+        let total = self.cols * self.rows;
         let (mut y, mut row) = (0usize, 0usize);
-        let depth = std::mem::take(&mut self.export_depth);
+        let depth_scale = self.export_depth_scale.take();
         for (word, bits) in self.drawn.iter_mut().enumerate() {
             let mut left = std::mem::take(bits);
+            if left == 0 {
+                continue;
+            }
+            let base = word * 64;
+            if left == u64::MAX && base + 64 <= total {
+                // Dense fast path: all 64 cells drawn — straight loop without
+                // trailing_zeros() bit-clearing overhead.
+                for bit in 0..64 {
+                    let i = base + bit;
+                    let z = std::mem::replace(&mut self.depth[i], f32::INFINITY);
+                    let Mark { ch, color } = self.marks[i];
+                    if SKIP_BLANK && ch == ' ' && color == (0, 0, 0) {
+                        continue;
+                    }
+                    if i - row >= cols {
+                        y = i / cols;
+                        row = y * cols;
+                    }
+                    let cell = if let Some(scale) = depth_scale {
+                        DirectCell::new(i - row, y, ch, color, None, 1 | crate::horizon_gpu::depth_attrs_with_scale(z, scale))
+                    } else {
+                        DirectCell::styled(i - row, y, ch, color, 1)
+                    };
+                    if PRINT { print = frame_print_cell(print, &cell); }
+                    out.push(cell);
+                }
+                continue;
+            }
             while left != 0 {
-                let i = word * 64 + left.trailing_zeros() as usize;
+                let i = base + left.trailing_zeros() as usize;
                 left &= left - 1;
                 let z = std::mem::replace(&mut self.depth[i], f32::INFINITY);
                 let Mark { ch, color } = self.marks[i];
-                if skip_blank && ch == ' ' && color == (0, 0, 0) {
+                if SKIP_BLANK && ch == ' ' && color == (0, 0, 0) {
                     continue;
                 }
                 if i - row >= cols {
                     y = i / cols;
                     row = y * cols;
                 }
-                let cell = DirectCell {
-                    x: i - row,
-                    y,
-                    ch,
-                    color,
-                    background: None,
-                    attrs: if depth { 1 | crate::horizon_gpu::depth_attrs(z) } else { 1 },
+                let cell = if let Some(scale) = depth_scale {
+                    DirectCell::new(i - row, y, ch, color, None, 1 | crate::horizon_gpu::depth_attrs_with_scale(z, scale))
+                } else {
+                    DirectCell::styled(i - row, y, ch, color, 1)
                 };
                 if PRINT { print = frame_print_cell(print, &cell); }
                 out.push(cell);
             }
         }
-        print
+        if PRINT { frame_print_finish(print, out.len()) } else { 0 }
     }
     #[cfg(test)]
     pub(crate) fn finish(mut self, out: &mut Vec<DirectCell>) {
@@ -769,6 +1001,13 @@ pub fn run(
     let mut seen = false;
     let mut rest = crate::fps_governor::Rest::new();
     while !stop.load(Ordering::Acquire) {
+        if crate::occlusion::hidden() {
+            crate::occlusion::wait_while_hidden(&stop);
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            last = Instant::now();
+        }
         let begin = Instant::now();
         let dt = (begin - last).as_secs_f32();
         last = begin;
@@ -812,10 +1051,10 @@ mod tests {
                 t.step(0.016, Some((1., 0.)), Sound::default());
             }
             t.draw(cols, rows, 1.75, &mut b);
-            assert!(b.iter().all(|c| c.x < cols
-                && c.y < rows
+            assert!(b.iter().all(|c| c.x_usize() < cols
+                && c.y_usize() < rows
                 && (c.ch.is_ascii() || matches!(c.ch, '▬' | '▌'))
-                && c.background.is_none()));
+                && c.background().is_none()));
             let mut keys = b.iter().map(|c| (c.x, c.y)).collect::<Vec<_>>();
             keys.sort();
             keys.dedup();
@@ -1002,7 +1241,7 @@ mod tests {
             let (mut a, mut b) = (vec![], vec![]);
             plain.recycle(&mut a);
             culled.recycle(&mut b);
-            a.retain(|c| mask.visible(c.x, c.y));
+            a.retain(|c| mask.visible(c.x_usize(), c.y_usize()));
             assert_eq!(a, b, "frame {frame}");
         }
         // A mask for another grid is ignored rather than misread.

@@ -37,44 +37,61 @@
 //! as soon as the cursor moves over bare desktop or a note plays there.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Ceilings the governor moves between. It comes down one level at a time
 /// and climbs as far as the measured cost allows.
 pub const LEVELS: [f64; 8] = [20.0, 24.0, 30.0, 40.0, 60.0, 90.0, 120.0, 144.0];
-pub const AUTO_START_FPS: f64 = 24.0;
+pub const AUTO_START_FPS: f64 = 60.0;
 /// The top level when the display's refresh rate is unknown.
 const DEFAULT_TOP: f64 = 60.0;
-const DEFAULT_BUDGET: f64 = 0.25;
+const DEFAULT_BUDGET: f64 = 0.35;
 const DEFAULT_GPU_BUDGET: f64 = 0.30;
-const MAX_BUDGET: f64 = 0.80;
+/// Tighter GPU ceiling above 60 fps so high-refresh modes (90/120/144 Hz) only
+/// unlock while the GPU stays in low-power clocks instead of bumping DVFS.
+const HIGH_FPS_GPU_BUDGET: f64 = 0.20;
+const HIGH_FPS_GPU_SCALE: f64 = HIGH_FPS_GPU_BUDGET / DEFAULT_GPU_BUDGET;
+/// Maximum ambient GPU baseline subtracted on active-busy counters (Apple AGX,
+/// AMD, NVML). Keeps startup frames from zeroing out the scene's own GPU cost
+/// while Intel RC6 (`IdleResidency`) retains full ambient subtraction.
+const MAX_ACTIVE_GPU_BASELINE: f64 = 0.08;
+const MAX_BUDGET: f64 = 1.00;
 const POWER_SUPPLIES: &str = "/sys/class/power_supply";
 /// Step up only when the next level would still sit comfortably inside the
 /// budget, for `UP_PERIODS` periods in a row; step down as soon as the
-/// current one clearly exceeds it. Process CPU time per frame is noisier than
-/// whole-GPU busy time, so it needs the wider margin.
-const UP_MARGIN: f64 = 1.6;
+/// current one clearly exceeds it. Matches `UP_MARGIN_GPU` for a clean 28%
+/// hysteresis band with `DOWN_MARGIN = 0.9`.
+const UP_MARGIN: f64 = 1.15;
 const UP_MARGIN_GPU: f64 = 1.15;
 const UP_PERIODS: u32 = 2;
 const DOWN_MARGIN: f64 = 0.9;
 const PERIOD: Duration = Duration::from_secs(5);
+/// Fast first check on AC cold starts (no cached learned FPS), stepping down
+/// immediately if over budget before switching to normal 5 s periods.
+const COLD_START_PERIOD: Duration = Duration::from_secs(2);
+/// Window used to sample system-wide GPU baseline before judging the scene.
+const GPU_BASELINE_WINDOW: Duration = Duration::from_millis(250);
+/// Fraction of the measured system-wide GPU baseline subtracted from samples.
+const GPU_BASELINE_SUBTRACT: f64 = 0.85;
 /// Periods ignored after start: they include loading, the intro and warm-up.
 const WARMUP_PERIODS: u32 = 2;
 const MIN_TICKS_PER_PERIOD: u64 = 40;
 /// Weight of the newest period in the running cost estimate.
 const EMA_ALPHA: f64 = 0.25;
 /// What one density step multiplies the cost of a frame by. A step has 1.78
-/// times the cells, but much of a frame does not grow with them: on the M2,
-/// four steps cost 2.7 times the CPU per frame; on a Ryzen 5900X two steps
-/// cost 2.1 times. A guess that is off corrects itself: a grid too costly
-/// comes back down on the next start.
-const DENSITY_COST: f64 = 1.4;
+/// times the cells, so `1.7` keeps `auto` density from sacrificing 120 Hz FPS
+/// for `auto+2` on full-screen scenes.
+const DENSITY_COST: f64 = 1.7;
 pub const MAX_LEARNED_DENSITY: i32 = 2;
 /// The share of the CPU budget a learned grid may spend at the display's
 /// rate. The rest of the budget is there to hold the frame rate, not to buy
 /// cells: at a quarter of a core, a finer grid gets 7.5%.
 const DENSITY_SHARE: f64 = 0.3;
+/// The share of the GPU budget a learned grid may spend at the display's rate,
+/// preventing low-CPU GPU-offloaded scenes from auto-inflating grid density
+/// into high continuous GPU load.
+const DENSITY_GPU_SHARE: f64 = 0.50;
 /// A finer grid must leave this much room at the display's rate, so the
 /// next start does not have to come down again.
 const DENSITY_MARGIN: f64 = 1.15;
@@ -95,6 +112,26 @@ static CAP_MILLI: AtomicU32 = AtomicU32::new(0);
 /// ticks rather than presented frames keeps the cost estimate stable when an
 /// effect goes quiet and skips redraws.
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Whether a producer is currently clamped below its governor ceiling by `Rest`.
+static RESTING: AtomicBool = AtomicBool::new(false);
+/// Latched whenever `note_resting(true)` is observed during a governor period,
+/// so the governor skips EMA, cap, density, and disk-cache updates for that
+/// period (preventing resting at 15/6 fps from poisoning learned FPS caches).
+static RESTED_IN_PERIOD: AtomicBool = AtomicBool::new(false);
+/// True while a GPU-offloaded scene (e.g. Event Horizon shader) is active.
+/// When no GPU busy meter is available, caps `Auto` at 60 fps and `density = 0`
+/// so unmetered GPUs cannot climb blindly to 144 Hz + `auto+2`.
+static GPU_SCENE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Mark whether a GPU-offloaded scene is currently active.
+pub fn set_gpu_scene_active(active: bool) {
+    GPU_SCENE_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Whether a GPU-offloaded scene is currently active.
+pub fn gpu_scene_active() -> bool {
+    GPU_SCENE_ACTIVE.load(Ordering::Acquire)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
@@ -131,6 +168,46 @@ pub fn note_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Record whether the producer's `Rest` policy is clamping below its requested
+/// governor ceiling. Any resting frame inside a governor period isolates that
+/// period from EMA, cap, density, and disk-cache updates.
+pub fn note_resting(resting: bool) {
+    RESTING.store(resting, Ordering::Relaxed);
+    if resting {
+        RESTED_IN_PERIOD.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Consume whether any rest clamping occurred during the period that just ended.
+fn take_rested_in_period() -> bool {
+    let latched = RESTED_IN_PERIOD.swap(false, Ordering::Relaxed);
+    latched || RESTING.load(Ordering::Relaxed)
+}
+
+/// Whether `level` is a clean divisor candidate for a display capped at `top`.
+/// On 120 Hz displays, skip non-divisor 90 fps so steps stay 120 <-> 60 <-> 40
+/// <-> 30 <-> 24 <-> 20 with zero 3:4 vsync judder.
+fn level_allowed_for_top(level: f64, top: f64) -> bool {
+    if level > top {
+        return false;
+    }
+    if (top - 120.0).abs() < 1.5 && (level - 90.0).abs() < 0.5 {
+        return false;
+    }
+    true
+}
+
+/// Snap an arbitrary or recalled FPS ceiling to the highest allowed level at or
+/// below it for `top`.
+fn snap_level_for_top(fps: f64, top: f64) -> f64 {
+    LEVELS
+        .iter()
+        .copied()
+        .filter(|&l| l <= fps && level_allowed_for_top(l, top))
+        .last()
+        .unwrap_or(LEVELS[0])
+}
+
 /// The ceiling for the next period given the current one and what a frame
 /// costs in process CPU time: one level up when the next level fits the
 /// budget with margin, one level down when the current one exceeds it.
@@ -160,6 +237,29 @@ pub fn affordable_fps(cpu_us_per_frame: f64, cpu_budget: f64, gpu_per_fps: Optio
     }
 }
 
+/// Effective GPU-affordable frame rate for `level`: levels `<= 60` use the full
+/// GPU budget (preserving old-laptop 24/30/60 fps targets), while levels `> 60`
+/// require the tighter `HIGH_FPS_GPU_BUDGET` ceiling so DVFS stays low-power.
+#[inline]
+fn gpu_affordable_for(level: f64, gpu: f64) -> f64 {
+    if level > 60.0 {
+        gpu * HIGH_FPS_GPU_SCALE
+    } else {
+        gpu
+    }
+}
+
+/// Effective top FPS and whether density learning may auto-inflate when a
+/// GPU-offloaded scene runs without a GPU busy meter.
+#[inline]
+fn unmetered_gpu_limits(top: f64, has_meter: bool, gpu_scene: bool) -> (f64, bool) {
+    if !has_meter && gpu_scene {
+        (top.min(60.0), true)
+    } else {
+        (top, false)
+    }
+}
+
 /// Up to the highest level, no higher than `top`, that fits both budgets
 /// with margin; one level down when the current one does not fit either.
 pub fn pick_level(current: f64, a: Affordable, top: f64) -> f64 {
@@ -168,14 +268,36 @@ pub fn pick_level(current: f64, a: Affordable, top: f64) -> f64 {
     if level > top {
         return top;
     }
-    if index > 0 && a.cpu.min(a.gpu) < level * DOWN_MARGIN {
-        return LEVELS[index - 1];
+    if !level_allowed_for_top(level, top) {
+        if let Some(up) = LEVELS[index + 1..]
+            .iter()
+            .copied()
+            .filter(|next| level_allowed_for_top(*next, top))
+            .filter(|next| a.cpu >= next * UP_MARGIN && gpu_affordable_for(*next, a.gpu) >= next * UP_MARGIN_GPU)
+            .last()
+        {
+            return up;
+        }
+        return LEVELS[..index]
+            .iter()
+            .copied()
+            .rev()
+            .find(|l| level_allowed_for_top(*l, top))
+            .unwrap_or(LEVELS[0]);
+    }
+    if index > 0 && a.cpu.min(gpu_affordable_for(level, a.gpu)) < level * DOWN_MARGIN {
+        return LEVELS[..index]
+            .iter()
+            .copied()
+            .rev()
+            .find(|l| level_allowed_for_top(*l, top))
+            .unwrap_or(LEVELS[0]);
     }
     LEVELS[index + 1..]
         .iter()
         .copied()
-        .take_while(|next| *next <= top)
-        .filter(|next| a.cpu >= next * UP_MARGIN && a.gpu >= next * UP_MARGIN_GPU)
+        .filter(|next| level_allowed_for_top(*next, top))
+        .filter(|next| a.cpu >= next * UP_MARGIN && gpu_affordable_for(*next, a.gpu) >= next * UP_MARGIN_GPU)
         .last()
         .unwrap_or(level)
 }
@@ -187,7 +309,7 @@ pub fn density_verdict(density: i32, cap: f64, top: f64, a: Affordable) -> i32 {
     if cap < top {
         return (density - 1).max(0);
     }
-    let room = (a.cpu * DENSITY_SHARE).min(a.gpu) / top / DENSITY_MARGIN;
+    let room = (a.cpu * DENSITY_SHARE).min(a.gpu * DENSITY_GPU_SHARE) / top / DENSITY_MARGIN;
     // Saturating: an unmeasured cost makes the room infinite.
     let steps = (room.ln() / DENSITY_COST.ln()).floor() as i32;
     density.saturating_add(steps).clamp(0, MAX_LEARNED_DENSITY)
@@ -211,35 +333,56 @@ pub fn recall_density(path: &Path) -> i32 {
 
 /// How long the cursor must rest, with no sound, before a scene slows down.
 pub const REST_AFTER: Duration = Duration::from_secs(8);
-/// The ceiling of a scene at rest: slow drift reads the same at 30 fps, and
-/// it divides 60, 120 and 144 Hz displays evenly enough to stay smooth.
-pub const REST_FPS: f64 = 30.0;
+/// The ceiling of a scene at rest: slow drift stays gentle at 15 fps, cutting
+/// compositor and GPU wakeups in half while still dividing 60 and 120 Hz evenly.
+pub const REST_FPS: f64 = 15.0;
+/// Rest ceiling when the cursor is over an app window and less than
+/// `LOW_VIS_THRESHOLD` of the desktop shows (e.g., tiled desktop with small gaps).
+pub const LOW_VIS_REST_FPS: f64 = 6.0;
+pub const LOW_VIS_THRESHOLD: f64 = 0.20;
+/// Ceiling under a `power-saver` / `low-power` platform power profile.
+pub const POWER_SAVER_FPS: f64 = 15.0;
+/// Ceiling when discharging with battery capacity below 20%.
+pub const LOW_BATTERY_FPS: f64 = 12.0;
+const LOW_BATTERY_PERCENT: f64 = 20.0;
+const PROFILE_POLL: Duration = Duration::from_secs(30);
 /// Sound below this level, on both bands, counts as silence.
 const SILENCE: f32 = 0.03;
 
 /// Slows a producer down while nothing it reacts to is happening.
 pub struct Rest {
     fps: Option<f64>,
+    low_vis_fps: Option<f64>,
     point: Option<(f32, f32)>,
     active: Instant,
     over_window: bool,
 }
 impl Rest {
     pub fn new() -> Self {
-        let fps = match std::env::var("TTFX_BG_REST_FPS").ok().as_deref().map(str::trim) {
-            Some("0" | "off") => None,
-            Some(v) => v.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 1.0).or(Some(REST_FPS)),
-            None => Some(REST_FPS),
+        let (fps, low_vis_fps) = match std::env::var("TTFX_BG_REST_FPS").ok().as_deref().map(str::trim) {
+            Some("0" | "off") => (None, None),
+            Some(v) => match v.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 1.0) {
+                Some(custom) => (Some(custom), Some(custom)),
+                None => (Some(REST_FPS), Some(LOW_VIS_REST_FPS)),
+            },
+            None => (Some(REST_FPS), Some(LOW_VIS_REST_FPS)),
         };
-        Self::with(fps, Instant::now())
+        Self::with_low_vis(fps, low_vis_fps, Instant::now())
     }
+    #[cfg(test)]
     fn with(fps: Option<f64>, now: Instant) -> Self {
-        Self { fps, point: None, active: now, over_window: false }
+        let low_vis = fps.map(|f| f.min(LOW_VIS_REST_FPS));
+        Self::with_low_vis(fps, low_vis, now)
+    }
+    fn with_low_vis(fps: Option<f64>, low_vis_fps: Option<f64>, now: Instant) -> Self {
+        Self { fps, low_vis_fps, point: None, active: now, over_window: false }
     }
     /// The ceiling for this frame: the rest rate while windows cover the
-    /// background, while the cursor is over an application window, or once
-    /// the cursor and the sound have been still for `REST_AFTER`; `cap`
-    /// otherwise. A fixed `cap` (a `fps=` setting) rests the same way.
+    /// background, while the cursor is over an application window (dropping
+    /// further to `LOW_VIS_REST_FPS` when less than 20% of the background is
+    /// unoccluded), or once the cursor and the sound have been still for
+    /// `REST_AFTER`; `cap` otherwise. A fixed `cap` (a `fps=` setting) rests
+    /// the same way.
     pub fn ceiling(
         &mut self,
         now: Instant,
@@ -248,6 +391,20 @@ impl Rest {
         treble: f32,
         covered: bool,
         cursor_over_window: bool,
+        cap: f64,
+    ) -> f64 {
+        let unoccluded = crate::occlusion::unoccluded_fraction();
+        self.ceiling_with_visibility(now, point, bass, treble, covered, cursor_over_window, unoccluded, cap)
+    }
+    pub fn ceiling_with_visibility(
+        &mut self,
+        now: Instant,
+        point: Option<(f32, f32)>,
+        bass: f32,
+        treble: f32,
+        covered: bool,
+        cursor_over_window: bool,
+        unoccluded_fraction: f64,
         cap: f64,
     ) -> f64 {
         if point != self.point || bass > SILENCE || treble > SILENCE {
@@ -263,10 +420,19 @@ impl Rest {
             self.active = now;
         }
         self.over_window = cursor_over_window;
-        match self.fps {
-            Some(rest) if covered || cursor_over_window || now.duration_since(self.active) >= REST_AFTER => cap.min(rest),
-            _ => cap,
-        }
+        let effective = if cursor_over_window && unoccluded_fraction < LOW_VIS_THRESHOLD {
+            match self.low_vis_fps {
+                Some(low) => cap.min(low),
+                None => cap,
+            }
+        } else {
+            match self.fps {
+                Some(rest) if covered || cursor_over_window || now.duration_since(self.active) >= REST_AFTER => cap.min(rest),
+                _ => cap,
+            }
+        };
+        note_resting(effective < cap);
+        effective
     }
 }
 
@@ -317,9 +483,62 @@ impl GpuMeter {
         None
     }
 
-    /// The kernel's meter when there is one, else NVML when its library loads.
+    /// Whether probing NVML is safe when no kernel DRM meter was found.
+    /// Reading `device/uevent` never wakes a D3cold PCI GPU. On hybrid Optimus
+    /// systems where an Intel/AMD iGPU card already exists, avoid probing NVML
+    /// (which would wake the secondary dGPU) unless `TTFX_BG_ALLOW_NVML=1`.
+    fn should_probe_nvml(drm: &Path, allow_env: bool) -> bool {
+        if allow_env {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(drm) else {
+            return false;
+        };
+        let mut has_nvidia = false;
+        let mut has_igpu = false;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_card = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("card") && !n.contains('-'));
+            if !is_card {
+                continue;
+            }
+            let Ok(uevent) = std::fs::read_to_string(path.join("device/uevent")) else {
+                continue;
+            };
+            for line in uevent.lines() {
+                if let Some(driver) = line.trim().strip_prefix("DRIVER=") {
+                    if driver == "nvidia" || driver.starts_with("nvidia") {
+                        has_nvidia = true;
+                    } else if matches!(driver, "i915" | "xe" | "amdgpu" | "radeon") {
+                        has_igpu = true;
+                    }
+                }
+            }
+        }
+        has_nvidia && !has_igpu
+    }
+
+    /// The kernel's meter when there is one, else NVML only when NVIDIA is the
+    /// primary active GPU (never waking a D3cold secondary dGPU) or forced via
+    /// `TTFX_BG_ALLOW_NVML=1`.
     fn find_any(drm: &Path) -> Option<Self> {
-        Self::find(drm).or_else(|| nvml::Nvml::open().map(GpuMeter::Nvml))
+        Self::find(drm).or_else(|| {
+            let allow_env = std::env::var("TTFX_BG_ALLOW_NVML").ok().as_deref() == Some("1");
+            Self::should_probe_nvml(drm, allow_env)
+                .then(nvml::Nvml::open)
+                .flatten()
+                .map(GpuMeter::Nvml)
+        })
+    }
+
+    fn max_baseline(&self) -> f64 {
+        match self {
+            GpuMeter::IdleResidency(_) => 1.0,
+            GpuMeter::BusyNs(_) | GpuMeter::BusyPercent(_) | GpuMeter::Nvml(_) => MAX_ACTIVE_GPU_BASELINE,
+        }
     }
 
     fn describe(&self) -> String {
@@ -430,6 +649,13 @@ fn read_number(path: &Path) -> Option<f64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Subtract `baseline * GPU_BASELINE_SUBTRACT` from a whole-GPU busy fraction
+/// so ambient desktop/compositor GPU load (e.g. Intel RC6 baseline ~46%) is not
+/// charged against the scene.
+fn subtract_gpu_baseline(raw_busy: f64, baseline: f64) -> f64 {
+    (raw_busy - baseline * GPU_BASELINE_SUBTRACT).clamp(0.0, 1.0)
+}
+
 /// Busy fraction of the GPU over a period, sampled once a second.
 struct GpuSampler {
     meter: GpuMeter,
@@ -438,6 +664,7 @@ struct GpuSampler {
     since: Instant,
     busy_sum: f64,
     samples: u32,
+    baseline: f64,
 }
 
 impl GpuSampler {
@@ -450,7 +677,29 @@ impl GpuSampler {
             GpuMeter::BusyNs(p) => read_busy_ns(p).unwrap_or(0),
             _ => 0,
         };
-        Self { meter, idle_start, busy_ns_start, since: Instant::now(), busy_sum: 0.0, samples: 0 }
+        Self { meter, idle_start, busy_ns_start, since: Instant::now(), busy_sum: 0.0, samples: 0, baseline: 0.0 }
+    }
+
+    /// Measure the ambient system-wide GPU busy fraction over `window` before
+    /// steady-state judging begins.
+    fn calibrate_baseline(&mut self, window: Duration) -> f64 {
+        let _ = self.raw_take();
+        if self.needs_periodic_sample() {
+            let step = (window / 5).max(Duration::from_millis(20));
+            for _ in 0..5 {
+                std::thread::sleep(step);
+                self.sample();
+            }
+        } else {
+            std::thread::sleep(window);
+        }
+        let base = self.raw_take().unwrap_or(0.0).clamp(0.0, self.meter.max_baseline());
+        self.baseline = base;
+        base
+    }
+
+    fn needs_periodic_sample(&self) -> bool {
+        matches!(self.meter, GpuMeter::BusyPercent(_) | GpuMeter::Nvml(_))
     }
 
     fn sample(&mut self) {
@@ -465,8 +714,8 @@ impl GpuSampler {
         }
     }
 
-    /// Busy fraction since the last call, and restart the period.
-    fn take(&mut self) -> Option<f64> {
+    /// Raw busy fraction since the last call, restarting the period.
+    fn raw_take(&mut self) -> Option<f64> {
         let busy = match &self.meter {
             GpuMeter::IdleResidency(p) => {
                 let idle = read_number(p)?;
@@ -488,6 +737,12 @@ impl GpuSampler {
         self.busy_sum = 0.0;
         self.samples = 0;
         busy
+    }
+
+    /// Busy fraction attributed to the scene (baseline-subtracted) since the
+    /// last call, restarting the period.
+    fn take(&mut self) -> Option<f64> {
+        self.raw_take().map(|raw| subtract_gpu_baseline(raw, self.baseline))
     }
 }
 
@@ -536,23 +791,131 @@ fn on_battery(supplies: &Path) -> bool {
     mains
 }
 
+/// True when any battery is discharging below `LOW_BATTERY_PERCENT`%.
+fn low_battery(supplies: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(supplies) else {
+        return false;
+    };
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        let is_bat = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("BAT"))
+            || std::fs::read_to_string(path.join("type")).is_ok_and(|t| t.trim() == "Battery");
+        if !is_bat {
+            continue;
+        }
+        let discharging = std::fs::read_to_string(path.join("status"))
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("Discharging"));
+        if discharging && read_number(&path.join("capacity")).is_some_and(|c| c < LOW_BATTERY_PERCENT) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PowerProfile {
+    PowerSaver,
+    Normal,
+}
+
+fn parse_power_profile(text: &str) -> PowerProfile {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("low-power") || trimmed.eq_ignore_ascii_case("power-saver") {
+        PowerProfile::PowerSaver
+    } else {
+        PowerProfile::Normal
+    }
+}
+
+/// Reads the system power profile with zero forks via ACPI `platform_profile`,
+/// falling back to `powerprofilesctl get` at most once every `PROFILE_POLL`.
+struct PowerProfileReader {
+    last_cmd: Option<Instant>,
+    cached: PowerProfile,
+    cmd_missing: bool,
+}
+
+impl PowerProfileReader {
+    fn new() -> Self {
+        Self { last_cmd: None, cached: PowerProfile::Normal, cmd_missing: false }
+    }
+
+    fn read(&mut self) -> PowerProfile {
+        if let Ok(text) = std::fs::read_to_string("/sys/firmware/acpi/platform_profile") {
+            let profile = parse_power_profile(&text);
+            self.cached = profile;
+            return profile;
+        }
+        if self.cmd_missing {
+            return PowerProfile::Normal;
+        }
+        if self.last_cmd.is_some_and(|t| t.elapsed() < PROFILE_POLL) {
+            return self.cached;
+        }
+        self.last_cmd = Some(Instant::now());
+        match std::process::Command::new("powerprofilesctl")
+            .arg("get")
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                self.cached = parse_power_profile(&String::from_utf8_lossy(&out.stdout));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.cmd_missing = true;
+                self.cached = PowerProfile::Normal;
+            }
+            _ => {
+                self.cached = PowerProfile::Normal;
+            }
+        }
+        self.cached
+    }
+}
+
+/// Power-driven FPS ceiling, if battery or power-saver mode restricts it.
+fn power_ceiling(supplies: &Path, profile: PowerProfile, hold_battery: bool) -> Option<(f64, &'static str)> {
+    if hold_battery && low_battery(supplies) {
+        return Some((LOW_BATTERY_FPS, "low battery"));
+    }
+    if profile == PowerProfile::PowerSaver {
+        return Some((POWER_SAVER_FPS, "power-saver"));
+    }
+    if hold_battery && on_battery(supplies) {
+        return Some((LEVELS[0], "battery"));
+    }
+    None
+}
+
 /// Whether the battery holds the scene at the lowest level: always on battery,
 /// unless the user chose to keep the charger's pace (`TTFX_BG_ON_BATTERY=full`).
-fn held_on_battery(supplies: &Path) -> bool {
-    battery_holds(std::env::var("TTFX_BG_ON_BATTERY").ok().as_deref()) && on_battery(supplies)
+fn battery_holds_env() -> bool {
+    battery_holds(std::env::var("TTFX_BG_ON_BATTERY").ok().as_deref())
 }
 
 fn battery_holds(choice: Option<&str>) -> bool {
     choice.map(str::trim) != Some("full")
 }
 
-/// A chosen limit gives way to the lowest level for as long as the charger is out.
-fn hold_battery_floor(fps: f64) {
+/// A chosen limit gives way to the power ceiling while on battery or power-saver.
+fn hold_battery_floor(fps: f64, monitor: Option<String>) {
     std::thread::Builder::new()
         .name("ttfx-fps-power".into())
-        .spawn(move || loop {
-            set_cap(if held_on_battery(Path::new(POWER_SUPPLIES)) { LEVELS[0] } else { fps });
-            std::thread::sleep(PERIOD);
+        .spawn(move || {
+            crate::occlusion::set_current(monitor);
+            let never_stop = std::sync::atomic::AtomicBool::new(false);
+            let mut profiles = PowerProfileReader::new();
+            loop {
+                if crate::occlusion::hidden() {
+                    crate::occlusion::wait_while_hidden(&never_stop);
+                }
+                let profile = profiles.read();
+                let limit = power_ceiling(Path::new(POWER_SUPPLIES), profile, battery_holds_env());
+                set_cap(limit.map_or(fps, |(l, _)| fps.min(l)));
+                std::thread::sleep(PERIOD);
+            }
         })
         .expect("spawn fps power watch");
 }
@@ -593,24 +956,32 @@ pub fn start_remembering(
     density: Option<DensityLearning>,
     log: impl Fn(String) + Send + 'static,
 ) {
+    let monitor = crate::occlusion::current_monitor();
     match mode {
         Mode::Unlimited => CAP_MILLI.store(0, Ordering::Relaxed),
         Mode::Fixed(fps) => {
             set_cap(fps);
-            if fps > LEVELS[0] {
-                hold_battery_floor(fps);
+            if fps > LOW_BATTERY_FPS {
+                hold_battery_floor(fps, monitor);
             }
         }
         Mode::Auto => {
             let supplies = Path::new(POWER_SUPPLIES);
-            let mut battery = held_on_battery(supplies);
-            let remembered =
-                move |memory: &Option<PathBuf>| memory.as_deref().and_then(recall).unwrap_or(AUTO_START_FPS).min(top);
-            let first = if battery { LEVELS[0] } else { remembered(&memory) };
-            set_cap(first);
+            let mut profiles = PowerProfileReader::new();
+            let mut power_limit = power_ceiling(supplies, profiles.read(), battery_holds_env());
+            let had_memory = memory.as_deref().and_then(recall).is_some();
             let budget = budget_from_env("TTFX_BG_CPU_BUDGET", (DEFAULT_BUDGET * work.max(1.0)).min(MAX_BUDGET));
             let gpu_budget = budget_from_env("TTFX_BG_GPU_BUDGET", DEFAULT_GPU_BUDGET);
             let meter = GpuMeter::find_any(Path::new("/sys/class/drm"));
+            let (initial_top, _) = unmetered_gpu_limits(top, meter.is_some(), gpu_scene_active());
+            let remembered = move |memory: &Option<PathBuf>, cap_top: f64| {
+                snap_level_for_top(memory.as_deref().and_then(recall).unwrap_or(AUTO_START_FPS).min(cap_top), cap_top)
+            };
+            let first = match power_limit {
+                Some((limit, _)) => limit.min(initial_top),
+                None => remembered(&memory, initial_top),
+            };
+            set_cap(first);
             log(format!(
                 "fps governor: auto up to {top} fps, budget {:.1}% of one core{}, starting at {first} fps{}",
                 budget * 100.0,
@@ -620,10 +991,20 @@ pub fn start_remembering(
             std::thread::Builder::new()
                 .name("ttfx-fps-gov".into())
                 .spawn(move || {
+                    crate::occlusion::set_current(monitor);
+                    let never_stop = std::sync::atomic::AtomicBool::new(false);
                     let mut gpu = meter.map(GpuSampler::new);
+                    if let Some(g) = gpu.as_mut() {
+                        let base = g.calibrate_baseline(GPU_BASELINE_WINDOW);
+                        if base >= 0.01 {
+                            log(format!("fps governor: calibrated GPU baseline {:.1}% (subtracting {:.1}%)", base * 100.0, base * GPU_BASELINE_SUBTRACT * 100.0));
+                        }
+                    }
+                    let _ = take_rested_in_period();
                     let mut last_cpu = process_cpu_us();
                     let mut last_ticks = TICKS.load(Ordering::Relaxed);
                     let mut periods = 0u32;
+                    let mut cold_start_pending = !had_memory && power_limit.is_none();
                     let mut cpu_ema: Option<f64> = None;
                     let mut gpu_ema: Option<f64> = None;
                     let mut up_streak = 0u32;
@@ -632,43 +1013,108 @@ pub fn start_remembering(
                     let mut learned = false;
                     let ema = |prev: Option<f64>, sample: f64| prev.map_or(sample, |p| p + EMA_ALPHA * (sample - p));
                     loop {
-                        for _ in 0..PERIOD.as_secs() {
-                            std::thread::sleep(Duration::from_secs(1));
+                        if crate::occlusion::hidden() {
+                            crate::occlusion::wait_while_hidden(&never_stop);
+                            let _ = take_rested_in_period();
+                            last_cpu = process_cpu_us();
+                            last_ticks = TICKS.load(Ordering::Relaxed);
                             if let Some(g) = gpu.as_mut() {
-                                g.sample();
+                                let _ = g.take();
+                            }
+                            continue;
+                        }
+                        let sleep_period = if cold_start_pending { COLD_START_PERIOD } else { PERIOD };
+                        if gpu.as_ref().is_some_and(GpuSampler::needs_periodic_sample) {
+                            for _ in 0..sleep_period.as_secs().max(1) {
+                                std::thread::sleep(Duration::from_secs(1));
+                                if crate::occlusion::hidden() {
+                                    break;
+                                }
+                                if let Some(g) = gpu.as_mut() {
+                                    g.sample();
+                                }
+                            }
+                            if crate::occlusion::hidden() {
+                                continue;
+                            }
+                        } else {
+                            std::thread::sleep(sleep_period);
+                            if crate::occlusion::hidden() {
+                                continue;
                             }
                         }
                         let cpu = process_cpu_us();
                         let ticks = TICKS.load(Ordering::Relaxed);
-                        let (d_cpu, d_ticks) = (cpu - last_cpu, ticks - last_ticks);
+                        let (d_cpu, d_ticks) = (cpu.saturating_sub(last_cpu), ticks.saturating_sub(last_ticks));
                         last_cpu = cpu;
                         last_ticks = ticks;
                         let gpu_busy = gpu.as_mut().and_then(GpuSampler::take);
-                        periods += 1;
-                        let unplugged = held_on_battery(supplies);
-                        if unplugged != battery {
-                            battery = unplugged;
-                            let cap = if battery { LEVELS[0] } else { remembered(&memory) };
+                        let rested = take_rested_in_period();
+                        let next_power = power_ceiling(supplies, profiles.read(), battery_holds_env());
+                        let (effective_top, lock_density_zero) = unmetered_gpu_limits(top, gpu.is_some(), gpu_scene_active());
+                        if next_power != power_limit {
+                            power_limit = next_power;
+                            cold_start_pending = false;
+                            let (cap, label) = match power_limit {
+                                Some((limit, reason)) => (limit.min(effective_top), reason),
+                                None => (remembered(&memory, effective_top), "mains"),
+                            };
                             up_streak = 0;
                             set_cap(cap);
-                            log(format!("fps governor: {} power, {cap} fps", if battery { "battery" } else { "mains" }));
+                            log(format!("fps governor: {label} power, {cap} fps"));
                         }
-                        if battery {
+                        if power_limit.is_some() {
                             continue;
                         }
+                        // Producer rested below its governor ceiling during this
+                        // period: discard measurements so resting at 15/6 fps
+                        // never poisons EMAs, cap, density, or disk caches.
+                        if rested {
+                            up_streak = 0;
+                            continue;
+                        }
+                        if cold_start_pending {
+                            cold_start_pending = false;
+                            periods = WARMUP_PERIODS;
+                            let min_ticks = (MIN_TICKS_PER_PERIOD * sleep_period.as_secs() / PERIOD.as_secs()).max(12);
+                            if d_ticks < min_ticks {
+                                continue;
+                            }
+                            let fps_now = d_ticks as f64 / sleep_period.as_secs_f64();
+                            let raw_cpu = d_cpu as f64 / d_ticks as f64;
+                            let raw_gpu = gpu_busy.map(|b| b / fps_now);
+                            let affordable = affordable_fps(raw_cpu, budget, raw_gpu, gpu_budget);
+                            let current = cap().unwrap_or(AUTO_START_FPS.min(effective_top));
+                            let next = pick_level(current, affordable, effective_top);
+                            if next < current {
+                                up_streak = 0;
+                                set_cap(next);
+                                log(format!(
+                                    "fps governor: cold-start {current:.0} -> {next:.0} fps ({raw_cpu:.0} us/frame, {:.1}% cpu{} over {d_ticks} frames; affordable cpu {:.0} gpu {:.0})",
+                                    d_cpu as f64 / sleep_period.as_micros() as f64 * 100.0,
+                                    gpu_busy.map_or(String::new(), |b| format!(", gpu {:.0}% busy", b * 100.0)),
+                                    affordable.cpu,
+                                    affordable.gpu,
+                                ));
+                            } else if next > current {
+                                up_streak = 1;
+                            }
+                            continue;
+                        }
+                        periods += 1;
                         // Paused (covered, locked, screen off) or still warming up: no data.
                         if periods <= WARMUP_PERIODS || d_ticks < MIN_TICKS_PER_PERIOD {
                             continue;
                         }
-                        let fps_now = d_ticks as f64 / PERIOD.as_secs_f64();
+                        let fps_now = d_ticks as f64 / sleep_period.as_secs_f64();
                         let cpu_cost = ema(cpu_ema, d_cpu as f64 / d_ticks as f64);
                         cpu_ema = Some(cpu_cost);
                         if let Some(busy) = gpu_busy {
                             gpu_ema = Some(ema(gpu_ema, busy / fps_now));
                         }
                         let affordable = affordable_fps(cpu_cost, budget, gpu_ema, gpu_budget);
-                        let current = cap().unwrap_or(AUTO_START_FPS);
-                        let mut next = pick_level(current, affordable, top);
+                        let current = cap().unwrap_or(AUTO_START_FPS.min(effective_top));
+                        let mut next = pick_level(current, affordable, effective_top);
                         if next > current {
                             up_streak += 1;
                             if up_streak < UP_PERIODS {
@@ -685,7 +1131,7 @@ pub fn start_remembering(
                             }
                             log(format!(
                                 "fps governor: {current:.0} -> {next:.0} fps ({cpu_cost:.0} us/frame, {:.1}% cpu{} over {d_ticks} frames; affordable cpu {:.0} gpu {:.0})",
-                                d_cpu as f64 / PERIOD.as_micros() as f64 * 100.0,
+                                d_cpu as f64 / sleep_period.as_micros() as f64 * 100.0,
                                 gpu_busy.map_or(String::new(), |b| format!(", gpu {:.0}% busy", b * 100.0)),
                                 affordable.cpu,
                                 affordable.gpu,
@@ -693,7 +1139,11 @@ pub fn start_remembering(
                         }
                         // Once per run: a scene on its way up or down has not settled yet.
                         if let Some(d) = density.as_ref().filter(|_| !learned) {
-                            let verdict = density_verdict(d.density, next, top, affordable);
+                            let verdict = if lock_density_zero {
+                                0
+                            } else {
+                                density_verdict(d.density, next, effective_top, affordable)
+                            };
                             if verdict == d.density || verdicts.last().is_some_and(|v| (*v > d.density) != (verdict > d.density)) {
                                 verdicts.clear();
                             }
@@ -789,8 +1239,9 @@ mod tests {
 
     #[test]
     fn an_old_machine_holds_24() {
-        // mbp-intel: 1.3 to 2.5 ms of process CPU per frame with the 8% budget.
-        for cost in [1700.0, 2100.0, 2500.0, 3300.0] {
+        // mbp-intel: 2.4 to 3.3 ms of process CPU per frame with the 8% budget
+        // sits between 24 * 0.9 = 21.6 fps and 30 * 1.15 = 34.5 fps.
+        for cost in [2400.0, 2700.0, 3000.0, 3300.0] {
             assert_eq!(next_cap(24.0, cost, 0.08, 60.0), 24.0, "{cost}");
         }
     }
@@ -803,13 +1254,31 @@ mod tests {
 
     #[test]
     fn a_fast_machine_climbs_to_the_display_rate_and_no_further() {
-        // 300 us per frame within 5% affords 166 fps: 90 fits with margin, 120 does not.
-        assert_eq!(next_cap(AUTO_START_FPS, 300.0, 0.05, 60.0), 60.0);
-        assert_eq!(next_cap(AUTO_START_FPS, 300.0, 0.05, 144.0), 90.0);
-        assert_eq!(next_cap(AUTO_START_FPS, 100.0, 0.25, 120.0), 120.0);
-        assert_eq!(next_cap(AUTO_START_FPS, 100.0, 0.25, 144.0), 144.0);
+        // 400 us per frame within 5% affords 125 fps: 90 fits with 1.15 margin on 144 Hz, 120 does not.
+        assert_eq!(next_cap(24.0, 400.0, 0.05, 60.0), 60.0);
+        assert_eq!(next_cap(24.0, 400.0, 0.05, 144.0), 90.0);
+        // On 120 Hz, 90 is skipped (not a clean divisor of 120), so 125 affordable holds 60 until 138.
+        assert_eq!(next_cap(24.0, 400.0, 0.05, 120.0), 60.0);
+        assert_eq!(next_cap(AUTO_START_FPS, 100.0, 0.35, 120.0), 120.0);
+        assert_eq!(next_cap(AUTO_START_FPS, 100.0, 0.35, 144.0), 144.0);
         // A ceiling above the display comes down to it.
-        assert_eq!(next_cap(120.0, 100.0, 0.25, 60.0), 60.0);
+        assert_eq!(next_cap(120.0, 100.0, 0.35, 60.0), 60.0);
+    }
+
+    #[test]
+    fn divisor_levels_skip_90_on_120hz_displays() {
+        let a_mid = Affordable { cpu: 115.0, gpu: f64::INFINITY };
+        // Climbing from 60 on 120 Hz skips 90 (needs 120 * 1.15 = 138 to reach 120).
+        assert_eq!(pick_level(60.0, a_mid, 120.0), 60.0);
+        assert_eq!(pick_level(60.0, Affordable { cpu: 140.0, gpu: f64::INFINITY }, 120.0), 120.0);
+        // Stepping down from 120 on 120 Hz lands directly on 60 (never 90).
+        assert_eq!(pick_level(120.0, Affordable { cpu: 100.0, gpu: f64::INFINITY }, 120.0), 60.0);
+        // A legacy cached 90 on 120 Hz snaps cleanly to 60 (or climbs to 120).
+        assert_eq!(snap_level_for_top(90.0, 120.0), 60.0);
+        assert_eq!(pick_level(90.0, a_mid, 120.0), 60.0);
+        assert_eq!(pick_level(90.0, Affordable { cpu: 140.0, gpu: f64::INFINITY }, 120.0), 120.0);
+        // 144 Hz still allows 90.
+        assert_eq!(pick_level(60.0, a_mid, 144.0), 90.0);
     }
 
     #[test]
@@ -828,29 +1297,27 @@ mod tests {
     fn the_balanced_budget_still_holds_an_old_laptop_near_24() {
         // mbp-intel: ~2 ms CPU per frame, ~0.96% GPU busy per fps. The GPU decides.
         let a = affordable_fps(2000.0, DEFAULT_BUDGET, Some(0.0096), DEFAULT_GPU_BUDGET);
-        assert_eq!(pick_level(AUTO_START_FPS, a, 60.0), 24.0);
+        assert_eq!(pick_level(24.0, a, 60.0), 24.0);
         assert_eq!(density_verdict(0, 24.0, 60.0, a), 0);
     }
 
     #[test]
     fn room_at_the_display_rate_buys_finer_grids() {
         let cpu = |fps: f64| Affordable { cpu: fps, gpu: f64::INFINITY };
-        // A grid gets 0.3 of the budget: at 60 fps a step needs
-        // 60 x 1.15 x 1.4 / 0.3 = 322 affordable, two need 451.
-        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(300.0)), 0);
-        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(330.0)), 1);
-        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(460.0)), 2);
+        // A grid gets 0.3 of the budget: at 60 fps with DENSITY_COST = 1.7,
+        // one step needs 60 x 1.15 x 1.7 / 0.3 = 391 affordable, two need 665.
+        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(380.0)), 0);
+        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(400.0)), 1);
+        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(670.0)), 2);
         assert_eq!(density_verdict(0, 60.0, 60.0, cpu(100_000.0)), MAX_LEARNED_DENSITY);
         assert_eq!(density_verdict(0, 60.0, 60.0, cpu(f64::INFINITY)), MAX_LEARNED_DENSITY);
-        assert_eq!(density_verdict(1, 60.0, 60.0, cpu(330.0)), 2, "counts from the grid it runs");
+        assert_eq!(density_verdict(1, 60.0, 60.0, cpu(400.0)), 2, "counts from the grid it runs");
         // A grid that costs more than its share comes back down, even at the display's rate.
         assert_eq!(density_verdict(2, 60.0, 60.0, cpu(200.0)), 1);
         assert_eq!(density_verdict(2, 60.0, 60.0, cpu(100.0)), 0);
-        assert_eq!(density_verdict(1, 60.0, 60.0, cpu(250.0)), 1, "holds between the two thresholds");
-        // The M2 at 120 Hz: 1.24 ms a frame within a quarter of a core affords 202 fps.
+        assert_eq!(density_verdict(1, 60.0, 60.0, cpu(300.0)), 1, "holds between the two thresholds");
+        // At 120 Hz, 202 affordable fps does not sacrifice 120 Hz for a finer grid.
         assert_eq!(density_verdict(0, 120.0, 120.0, cpu(202.0)), 0);
-        // Sand Clock Zen on a Ryzen 5900X: 0.67 ms a frame affords 373 fps, one step.
-        assert_eq!(density_verdict(0, 60.0, 60.0, cpu(373.0)), 1);
         // Below the display's rate the grid gives way first, down to auto.
         assert_eq!(density_verdict(2, 40.0, 60.0, cpu(50.0)), 1);
         assert_eq!(density_verdict(0, 40.0, 60.0, cpu(50.0)), 0);
@@ -913,18 +1380,108 @@ mod tests {
         assert_eq!(rest.ceiling(at(28.3), Some((0.9, 0.1)), 0.3, 0.0, false, false, 120.0), 120.0, "music on the desktop wakes it");
         assert_eq!(rest.ceiling(at(28.4), Some((0.5, 0.5)), 0.3, 0.0, false, true, 60.0), REST_FPS);
         // Never above a cap below the rest rate.
-        assert_eq!(rest.ceiling(at(28.5), Some((0.5, 0.5)), 0.0, 0.0, false, true, 20.0), 20.0);
+        assert_eq!(rest.ceiling(at(28.5), Some((0.5, 0.5)), 0.0, 0.0, false, true, 10.0), 10.0);
+        assert_eq!(REST_FPS, 15.0);
+    }
+
+    #[test]
+    fn low_visibility_over_window_drops_rest_to_6fps_while_respecting_env_override() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut rest = Rest::with_low_vis(Some(REST_FPS), Some(LOW_VIS_REST_FPS), t0);
+        // Mostly occluded tiled desktop (< 20% visible) with cursor over window -> 6 fps.
+        assert_eq!(rest.ceiling_with_visibility(at(0.0), Some((0.5, 0.5)), 0.0, 0.0, false, true, 0.10, 60.0), LOW_VIS_REST_FPS);
+        // >= 20% visible with cursor over window -> normal 15 fps rest.
+        assert_eq!(rest.ceiling_with_visibility(at(0.1), Some((0.5, 0.5)), 0.0, 0.0, false, true, 0.25, 60.0), REST_FPS);
+        // Cursor moves onto a visible desktop gap -> wakes to full cap immediately.
+        assert_eq!(rest.ceiling_with_visibility(at(0.2), Some((0.01, 0.01)), 0.0, 0.0, false, false, 0.10, 60.0), 60.0);
+        // Never exceeds a cap lower than 6 fps.
+        assert_eq!(rest.ceiling_with_visibility(at(0.3), Some((0.5, 0.5)), 0.0, 0.0, false, true, 0.05, 4.0), 4.0);
+        // Custom TTFX_BG_REST_FPS override applies to low-vis too.
+        let mut custom = Rest::with_low_vis(Some(20.0), Some(20.0), t0);
+        assert_eq!(custom.ceiling_with_visibility(at(0.0), Some((0.5, 0.5)), 0.0, 0.0, false, true, 0.05, 60.0), 20.0);
+        // TTFX_BG_REST_FPS=0 disables low-vis rest too.
+        let mut off = Rest::with_low_vis(None, None, t0);
+        assert_eq!(off.ceiling_with_visibility(at(0.0), Some((0.5, 0.5)), 0.0, 0.0, true, true, 0.01, 60.0), 60.0);
+        assert_eq!(LOW_VIS_REST_FPS, 6.0);
+    }
+
+    #[test]
+    fn power_profile_and_low_battery_cap_fps() {
+        assert_eq!(parse_power_profile("low-power\n"), PowerProfile::PowerSaver);
+        assert_eq!(parse_power_profile("power-saver\n"), PowerProfile::PowerSaver);
+        assert_eq!(parse_power_profile("balanced\n"), PowerProfile::Normal);
+        assert_eq!(parse_power_profile("performance\n"), PowerProfile::Normal);
+
+        let dir = std::env::temp_dir().join(format!("ttfx-lowbat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("AC")).unwrap();
+        std::fs::write(dir.join("AC/type"), "Mains\n").unwrap();
+        std::fs::write(dir.join("AC/online"), "1\n").unwrap();
+        std::fs::create_dir_all(dir.join("BAT0")).unwrap();
+        std::fs::write(dir.join("BAT0/type"), "Battery\n").unwrap();
+        std::fs::write(dir.join("BAT0/status"), "Charging\n").unwrap();
+        std::fs::write(dir.join("BAT0/capacity"), "10\n").unwrap();
+        assert!(!low_battery(&dir), "charging battery is not low-battery throttled");
+        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, true), None);
+        assert_eq!(power_ceiling(&dir, PowerProfile::PowerSaver, true), Some((POWER_SAVER_FPS, "power-saver")));
+
+        std::fs::write(dir.join("AC/online"), "0\n").unwrap();
+        std::fs::write(dir.join("BAT0/status"), "Discharging\n").unwrap();
+        std::fs::write(dir.join("BAT0/capacity"), "50\n").unwrap();
+        assert!(!low_battery(&dir));
+        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, true), Some((LEVELS[0], "battery")));
+        assert_eq!(power_ceiling(&dir, PowerProfile::PowerSaver, true), Some((POWER_SAVER_FPS, "power-saver")));
+
+        std::fs::write(dir.join("BAT0/capacity"), "19\n").unwrap();
+        assert!(low_battery(&dir));
+        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, true), Some((LOW_BATTERY_FPS, "low battery")));
+        assert_eq!(power_ceiling(&dir, PowerProfile::PowerSaver, true), Some((LOW_BATTERY_FPS, "low battery")));
+        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, false), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn stepping_up_needs_margin_and_stepping_down_needs_excess() {
-        // 1.0 ms affords 50 fps: not 1.6 x 60, so 40 holds; 30 needs 64 to step up.
+        // 1.0 ms affords 50 fps: below 1.15 x 60 = 69, so 40 holds; 30 needs 1.15 x 40 = 46 to step up.
         assert_eq!(next_cap(40.0, 1000.0, 0.05, 60.0), 40.0);
-        assert_eq!(next_cap(30.0, 1000.0, 0.05, 60.0), 30.0);
-        assert_eq!(next_cap(30.0, 700.0, 0.05, 60.0), 40.0);
+        assert_eq!(next_cap(30.0, 1150.0, 0.05, 60.0), 30.0);
+        assert_eq!(next_cap(30.0, 1000.0, 0.05, 60.0), 40.0);
         // 1.3 ms affords 38 fps: below 0.9 x 40 only once under 36.
         assert_eq!(next_cap(40.0, 1300.0, 0.05, 60.0), 40.0);
         assert_eq!(next_cap(40.0, 1400.0, 0.05, 60.0), 30.0);
+    }
+
+    #[test]
+    fn rest_isolation_latches_period_until_governor_consumes_it() {
+        let t0 = Instant::now();
+        let at = |s: f64| t0 + Duration::from_secs_f64(s);
+        let mut rest = Rest::with_low_vis(Some(REST_FPS), Some(LOW_VIS_REST_FPS), t0);
+        // Start clean.
+        note_resting(false);
+        let _ = take_rested_in_period();
+        // Active bare desktop -> not resting.
+        assert_eq!(rest.ceiling_with_visibility(at(0.0), Some((0.5, 0.5)), 0.0, 0.0, false, false, 1.0, 60.0), 60.0);
+        assert!(!take_rested_in_period());
+        // Cursor over window clamps below cap -> latches RESTED_IN_PERIOD.
+        assert_eq!(rest.ceiling_with_visibility(at(1.0), Some((0.5, 0.5)), 0.0, 0.0, false, true, 0.5, 60.0), REST_FPS);
+        // Even if the producer wakes before the 5 s governor period ends, the
+        // period still reports rested=true so it cannot poison the EMA/cache.
+        assert_eq!(rest.ceiling_with_visibility(at(2.0), Some((0.2, 0.2)), 0.0, 0.0, false, false, 1.0, 60.0), 60.0);
+        assert!(take_rested_in_period());
+        // The following full active period is clean.
+        assert!(!take_rested_in_period());
+    }
+
+    #[test]
+    fn gpu_baseline_subtraction_unlocks_high_ambient_igpu() {
+        // Intel RC6 bare desktop reads ~46% busy; scene brings total to 55%.
+        // Subtracting 0.46 * 0.85 = 0.391 leaves 0.159 attributed to the scene.
+        let attributed = subtract_gpu_baseline(0.55, 0.46);
+        assert!((attributed - 0.159).abs() < 1e-6, "{attributed}");
+        assert_eq!(subtract_gpu_baseline(0.30, 0.46), 0.0, "clamps at 0");
+        assert_eq!(subtract_gpu_baseline(0.50, 0.0), 0.50, "zero baseline leaves sample intact");
     }
 
     #[test]
@@ -942,8 +1499,9 @@ mod tests {
 
     #[test]
     fn without_a_gpu_meter_only_the_cpu_counts() {
-        assert_eq!(pick_level(30.0, affordable_fps(1600.0, 0.08, None, 0.30), 60.0), 30.0);
-        assert_eq!(pick_level(30.0, affordable_fps(1000.0, 0.08, None, 0.30), 60.0), 40.0);
+        // 1800 us at 8% affords 44.4 fps (< 40 * 1.15 = 46), so 30 holds; 1600 us affords 50 -> 40.
+        assert_eq!(pick_level(30.0, affordable_fps(1800.0, 0.08, None, 0.30), 60.0), 30.0);
+        assert_eq!(pick_level(30.0, affordable_fps(1600.0, 0.08, None, 0.30), 60.0), 40.0);
     }
 
     #[test]
@@ -1016,5 +1574,132 @@ mod tests {
     #[test]
     fn no_frames_means_no_change() {
         assert_eq!(next_cap(30.0, 0.0, 0.05, 60.0), 30.0);
+    }
+
+    #[test]
+    fn density_gpu_share_prevents_low_cpu_gpu_scene_inflation() {
+        // Low-CPU GPU-offloaded scene: plenty of CPU room (1000 fps) and 150 fps
+        // GPU affordable at 30% budget (~12% GPU busy at 60 fps).
+        // With DENSITY_GPU_SHARE = 0.50, 150 * 0.50 / 60 / 1.15 = 1.087 (< 1.7),
+        // so density stays at 0 instead of inflating into ~28% GPU busy.
+        assert_eq!(density_verdict(0, 60.0, 60.0, Affordable { cpu: 1000.0, gpu: 150.0 }), 0);
+        // Once GPU has >= 2x headroom (e.g. 260 affordable -> 130 / 60 / 1.15 = 1.88 >= 1.7), +1 unlocks.
+        assert_eq!(density_verdict(0, 60.0, 60.0, Affordable { cpu: 1000.0, gpu: 260.0 }), 1);
+    }
+
+    #[test]
+    fn busy_ns_baseline_clamps_to_8pct_while_idle_residency_keeps_full_ambient() {
+        let root = std::env::temp_dir().join(format!("ttfx-gov-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let agx_dir = root.join("agx");
+        let rc6_dir = root.join("rc6");
+        std::fs::create_dir_all(&agx_dir).unwrap();
+        std::fs::create_dir_all(&rc6_dir).unwrap();
+        let agx_path = agx_dir.join("agx_stats");
+        let rc6_path = rc6_dir.join("rc6_residency_ms");
+
+        // BusyNs (Apple AGX): even if startup frames saturate 100% of the
+        // calibration window, baseline clamps to <= 0.08 so the scene's own
+        // GPU load is never subtracted away.
+        std::fs::write(&agx_path, "busy_ns 0\n").unwrap();
+        let mut agx = GpuSampler::new(GpuMeter::BusyNs(agx_path.clone()));
+        let agx_writer = agx_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::write(&agx_writer, "busy_ns 500000000\n").unwrap();
+        });
+        let agx_base = agx.calibrate_baseline(Duration::from_millis(40));
+        handle.join().unwrap();
+        assert!(agx_base <= MAX_ACTIVE_GPU_BASELINE + 1e-9, "agx baseline {agx_base} exceeded 0.08");
+        assert!((agx_base - MAX_ACTIVE_GPU_BASELINE).abs() < 1e-6, "expected clamp to 0.08, got {agx_base}");
+        // Subsequent 20% busy period keeps >= 13% attributed to the scene.
+        let attributed = subtract_gpu_baseline(0.20, agx.baseline);
+        assert!(attributed > 0.12, "scene cost should remain visible: {attributed}");
+
+        // IdleResidency (Intel RC6): high ambient (~50% busy = ~50% idle) stays
+        // unclamped so Intel desktop ambient load is still subtracted.
+        std::fs::write(&rc6_path, "1000\n").unwrap();
+        let mut rc6 = GpuSampler::new(GpuMeter::IdleResidency(rc6_path.clone()));
+        // Writing the same idle counter during a 40ms window reads ~100% busy (0 ms idle);
+        // writing +20ms idle after 40ms reads ~50% busy, well above 0.08.
+        let rc6_writer = rc6_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            std::fs::write(&rc6_writer, "1020\n").unwrap();
+        });
+        let rc6_base = rc6.calibrate_baseline(Duration::from_millis(40));
+        handle.join().unwrap();
+        assert!(rc6_base > 0.25, "Intel RC6 ambient baseline should not clamp to 0.08: {rc6_base}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn high_refresh_above_60_requires_tighter_gpu_ceiling() {
+        // 120 fps at 25% GPU busy => gpu_per_fps = 0.25 / 120 = 0.002083.
+        // At 30% default budget, a.gpu = 144 fps (would pass 120 * 1.15 = 138 without guard!).
+        // With HIGH_FPS_GPU_BUDGET = 0.20 guard, effective GPU affordable for 120 is 144 * 2/3 = 96.
+        let busy_25pct = affordable_fps(500.0, DEFAULT_BUDGET, Some(0.25 / 120.0), DEFAULT_GPU_BUDGET);
+        assert_eq!(pick_level(60.0, busy_25pct, 120.0), 60.0, "25% GPU busy at 120 Hz must not unlock 120");
+        assert_eq!(pick_level(120.0, busy_25pct, 120.0), 60.0, "25% GPU busy at 120 Hz steps down to 60");
+        // 120 fps at 15% GPU busy => effective GPU affordable for 120 is 240 * 2/3 = 160 >= 138 -> unlocks 120!
+        let busy_15pct = affordable_fps(500.0, DEFAULT_BUDGET, Some(0.15 / 120.0), DEFAULT_GPU_BUDGET);
+        assert_eq!(pick_level(60.0, busy_15pct, 120.0), 120.0, "15% GPU busy unlocks 120 Hz");
+        assert_eq!(pick_level(120.0, busy_15pct, 120.0), 120.0, "holds 120 Hz comfortably");
+        // Levels <= 60 still use the full 30% GPU budget.
+        let busy_24pct_at_60 = affordable_fps(500.0, DEFAULT_BUDGET, Some(0.24 / 60.0), DEFAULT_GPU_BUDGET);
+        assert_eq!(pick_level(40.0, busy_24pct_at_60, 60.0), 60.0, "60 fps uses full 30% GPU budget");
+    }
+
+    #[test]
+    fn unmetered_gpu_scene_caps_at_60_and_zero_density() {
+        assert_eq!(unmetered_gpu_limits(144.0, false, true), (60.0, true));
+        assert_eq!(unmetered_gpu_limits(120.0, false, true), (60.0, true));
+        assert_eq!(unmetered_gpu_limits(60.0, false, true), (60.0, true));
+        assert_eq!(unmetered_gpu_limits(144.0, true, true), (144.0, false));
+        assert_eq!(unmetered_gpu_limits(144.0, false, false), (144.0, false));
+        // Atomic flag defaults to false and round-trips cleanly.
+        set_gpu_scene_active(true);
+        assert!(gpu_scene_active());
+        set_gpu_scene_active(false);
+        assert!(!gpu_scene_active());
+    }
+
+    #[test]
+    fn optimus_nvml_guard_avoids_waking_secondary_dgpu() {
+        let root = std::env::temp_dir().join(format!("ttfx-gov-nvml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Pure NVIDIA desktop: safe to probe NVML.
+        let nv_only = root.join("nv_only");
+        std::fs::create_dir_all(nv_only.join("card0/device")).unwrap();
+        std::fs::write(nv_only.join("card0/device/uevent"), "DRIVER=nvidia\n").unwrap();
+        assert!(GpuMeter::should_probe_nvml(&nv_only, false));
+
+        // Optimus (Intel iGPU + NVIDIA dGPU): must NOT probe NVML unless forced.
+        let optimus = root.join("optimus");
+        std::fs::create_dir_all(optimus.join("card0/device")).unwrap();
+        std::fs::create_dir_all(optimus.join("card1/device")).unwrap();
+        std::fs::write(optimus.join("card0/device/uevent"), "DRIVER=i915\n").unwrap();
+        std::fs::write(optimus.join("card1/device/uevent"), "DRIVER=nvidia\n").unwrap();
+        assert!(!GpuMeter::should_probe_nvml(&optimus, false));
+        assert!(GpuMeter::should_probe_nvml(&optimus, true));
+
+        // AMD iGPU + NVIDIA dGPU: also must NOT probe NVML unless forced.
+        let amd_nv = root.join("amd_nv");
+        std::fs::create_dir_all(amd_nv.join("card0/device")).unwrap();
+        std::fs::create_dir_all(amd_nv.join("card1/device")).unwrap();
+        std::fs::write(amd_nv.join("card0/device/uevent"), "DRIVER=nvidia\n").unwrap();
+        std::fs::write(amd_nv.join("card1/device/uevent"), "DRIVER=amdgpu\n").unwrap();
+        assert!(!GpuMeter::should_probe_nvml(&amd_nv, false));
+        assert!(GpuMeter::should_probe_nvml(&amd_nv, true));
+
+        // Non-NVIDIA system (e.g. Apple/VM): never probe NVML unless forced.
+        let apple = root.join("apple");
+        std::fs::create_dir_all(apple.join("card0/device")).unwrap();
+        std::fs::write(apple.join("card0/device/uevent"), "DRIVER=apple\n").unwrap();
+        assert!(!GpuMeter::should_probe_nvml(&apple, false));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

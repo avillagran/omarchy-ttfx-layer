@@ -18,7 +18,8 @@
 //! The output size comes from `--width/--height/--scale` (physical pixels),
 //! else from `OMARCHY_BG_LIVE_WIDTH/HEIGHT/SCALE`, else from Hyprland.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -37,9 +38,82 @@ const DEFAULT_EFFECTS: &[&str] = &["matrix", "decrypt", "rings", "thunderstorm",
 const DEFAULT_ROTATE_SECS: u64 = 30;
 
 static TERMINATED: AtomicBool = AtomicBool::new(false);
+static TERMINATE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn on_terminate(_signal: libc::c_int) {
     TERMINATED.store(true, Ordering::SeqCst);
+    let fd = TERMINATE_FD.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let val = 1u64;
+        // SAFETY: `write` on an eventfd is async-signal-safe.
+        let _ = unsafe { libc::write(fd, (&val as *const u64).cast(), 8) };
+    }
+}
+
+/// Blocking eventfd wakeup for the standalone main thread (zero idle polling).
+struct MainWakeup {
+    fd: OwnedFd,
+}
+
+impl MainWakeup {
+    fn new() -> Result<Self> {
+        // SAFETY: eventfd takes no pointers and returns a fresh owned descriptor.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            bail!("eventfd failed: {}", std::io::Error::last_os_error());
+        }
+        Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(fd) } })
+    }
+
+    fn notify(&self) {
+        let val = 1u64;
+        let _ = unsafe { libc::write(self.fd.as_raw_fd(), (&val as *const u64).cast(), 8) };
+    }
+
+    fn drain(&self) {
+        let mut buf = 0u64;
+        let _ = unsafe { libc::read(self.fd.as_raw_fd(), (&mut buf as *mut u64).cast(), 8) };
+    }
+
+    /// Block until `done()` returns true or `timeout` elapses (infinite if `None`).
+    fn wait(&self, timeout: Option<Duration>, done: impl Fn() -> bool) {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            if done() {
+                return;
+            }
+            let poll_ms = match deadline {
+                None => -1,
+                Some(end) => {
+                    let Some(rem) = end.checked_duration_since(Instant::now()) else {
+                        return;
+                    };
+                    rem.as_millis().clamp(1, i32::MAX as u128) as i32
+                }
+            };
+            let mut pfd = libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            if rc > 0 {
+                self.drain();
+            } else if rc == 0 && deadline.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+struct NotifyOnDrop(Arc<MainWakeup>);
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
+
+struct TerminateFdGuard;
+impl Drop for TerminateFdGuard {
+    fn drop(&mut self) {
+        TERMINATE_FD.store(-1, Ordering::SeqCst);
+    }
 }
 
 /// True when the program was started under this name (a symlink or copy).
@@ -244,14 +318,6 @@ fn grid_for(width: i32, height: i32, scale: f64, resolution: i64, density: i32) 
     (cols, rows, cell_px, (ch / cw) as f32)
 }
 
-/// Sleep up to `duration`, waking early when `done` returns true.
-fn wait_until(duration: Duration, done: impl Fn() -> bool) {
-    let end = Instant::now() + duration;
-    while Instant::now() < end && !done() {
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Printed by `--probe`, so callers can tell this build from older ones that
 /// would start the plugin controller instead.
 pub const PROBE: &str = "omarchy-ttfx-layer 1";
@@ -278,10 +344,26 @@ pub fn run(args: &[String]) -> Result<()> {
         println!("{response}");
         return Ok(());
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Bound glibc per-thread malloc arenas so background worker threads do
+        // not retain megabytes of idle arena RSS.
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
     let opts = parse(args)?;
+    let main_wake = Arc::new(MainWakeup::new()?);
+    TERMINATE_FD.store(main_wake.fd.as_raw_fd(), Ordering::SeqCst);
+    let _term_fd_guard = TerminateFdGuard;
     unsafe {
         libc::signal(libc::SIGTERM, on_terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_terminate as *const () as libc::sighandler_t);
+    }
+    // Bottom-layer backgrounds pause and cull when hidden/occluded; overlay
+    // layers (screensavers) sit above all windows and never pause/cull.
+    let cull_output = (!opts.overlay).then(|| opts.output.clone()).flatten();
+    if cull_output.is_some() {
+        crate::occlusion::start();
+        crate::occlusion::set_current(cull_output.clone());
     }
     let mode = fps_governor::parse_mode(
         opts.fps.as_deref().or(std::env::var("TTFX_BG_MAX_FPS").ok().as_deref()).or(Some("auto")),
@@ -314,6 +396,14 @@ pub fn run(args: &[String]) -> Result<()> {
         opts.resolution
     };
     let (cols, rows, cell_px, cell_aspect) = grid_for(width, height, scale, resolution, density);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // Reclaim temporary Pango font-measurement allocations right after grid setup.
+        malloc_trim(0);
+    }
     let cfg = Config {
         effects: opts.effects.clone(),
         audio: opts.audio,
@@ -327,15 +417,19 @@ pub fn run(args: &[String]) -> Result<()> {
 
     let snapshot = Arc::new(Mutex::new(Vec::<DirectCell>::new()));
     let generation = Arc::new(AtomicU64::new(0));
+    let fingerprint = Arc::new(AtomicU64::new(0));
     let layer_stop = Arc::new(AtomicBool::new(false));
     let wakeup = Arc::new(frame_wakeup::FrameWakeup::new(layer_stop.clone())?);
     let pointer = (opts.interactive_matrix || opts.interactive_eye || opts.interactive_tunnel).then(||Arc::new(crate::interactive_matrix::PointerState::default()));
     let pointer_tracker = pointer.as_ref().map(|p|
         crate::interactive_matrix::track_global(p.clone(), layer_stop.clone(), opts.output.as_deref(), opts.interactive_eye)
     ).transpose()?;
-    // Event Horizon traces its disk on the GPU once the layer compiled the
-    // shader; every other scene ignores the link.
-    let horizon = opts.neon_scene.is_some().then(crate::horizon_gpu::HorizonLink::new);
+    // Pass-1 GPU scenes (`event-horizon`, `load-canyon`, `neon-avenue`) run on
+    // the GPU once the layer compiles their shader; other scenes ignore the link.
+    let gpu_scene = opts.neon_scene.is_some().then(crate::gpu_scene::SceneLink::new);
+    // Dense Raster scenes hand off pre-packed CellPlanes in O(1) directly into
+    // GpuGrid::fg, bypassing Vec<DirectCell> and fill_cells scatter.
+    let plane_channel = opts.neon_scene.is_some().then(|| Arc::new(crate::frame_handoff::CellPlaneChannel::new()));
     let spec = wl_layer::LayerSpec {
         output: opts.output.clone(),
         namespace: opts.namespace.clone(),
@@ -346,14 +440,18 @@ pub fn run(args: &[String]) -> Result<()> {
         cell_px,
         opaque: true,
         show_fps: false,
-        horizon: horizon.clone(),
+        gpu_scene: gpu_scene.clone(),
+        fingerprint: Some(fingerprint.clone()),
+        plane_channel: plane_channel.clone(),
     };
     let layer = {
-        let (snapshot, generation, stop, wakeup) =
-            (snapshot.clone(), generation.clone(), layer_stop.clone(), wakeup.clone());
+        let (snapshot, generation, stop, wakeup, main_wake) =
+            (snapshot.clone(), generation.clone(), layer_stop.clone(), wakeup.clone(), main_wake.clone());
         thread::Builder::new().name("ttfx-wayland".into()).spawn(move || {
+            let _notify = NotifyOnDrop(main_wake);
             let result = wl_layer::run(spec, snapshot, generation, stop.clone(), wakeup);
             stop.store(true, Ordering::Release);
+            crate::occlusion::notify_stop();
             result
         })?
     };
@@ -389,22 +487,23 @@ pub fn run(args: &[String]) -> Result<()> {
             let pointer = pointer.clone();
             let eye = opts.interactive_eye;
             let tunnel=opts.interactive_tunnel;let scene=opts.neon_scene;
-            // Scenes slow down and cull while windows cover a background.
-            // Overlay layers (screensavers) sit above windows and never cull.
-            let output = (!opts.overlay).then(|| opts.output.clone()).flatten();
-            if pointer.is_some() && (scene.is_some() || tunnel) && output.is_some() {
-                crate::occlusion::start();
-            }
-            let (cfg, effect, snapshot, generation, stop, wakeup) =
-                (cfg.clone(), effect.clone(), snapshot.clone(), generation.clone(), producer_stop.clone(), wakeup.clone());
-            let horizon = horizon.clone();
+            let output = cull_output.clone();
+            let (cfg, effect, snapshot, generation, fingerprint, stop, wakeup) =
+                (cfg.clone(), effect.clone(), snapshot.clone(), generation.clone(), fingerprint.clone(), producer_stop.clone(), wakeup.clone());
+            let gpu_scene = gpu_scene.clone();
+            let plane_channel = plane_channel.clone();
+            let prod_wake = main_wake.clone();
             thread::Builder::new().name(format!("ttfx-gpu-{effect}")).spawn(move || {
-                if let Some(pointer) = pointer {
-                    if scene.is_some() || tunnel {crate::occlusion::set_current(output);}
+                let _notify = NotifyOnDrop(prod_wake);
+                crate::occlusion::set_current(output);
+                fingerprint.store(0, Ordering::Release);
+                crate::frame_handoff::set_current_fingerprint(Some(fingerprint));
+                crate::frame_handoff::set_current_plane_channel(plane_channel);
+                let result = if let Some(pointer) = pointer {
                     if let Some(scene)=scene {
-                        crate::horizon_gpu::set_current(horizon);
+                        crate::gpu_scene::set_current(gpu_scene);
                         let result=crate::neon_scenes::run(scene,cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup);
-                        crate::horizon_gpu::set_current(None);
+                        crate::gpu_scene::set_current(None);
                         result
                     }
                     else if tunnel {crate::interactive_tunnel::run(cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup)}
@@ -412,20 +511,26 @@ pub fn run(args: &[String]) -> Result<()> {
                     else { crate::interactive_matrix::run(cols,rows,cell_aspect,pointer,snapshot,generation,stop,wakeup) }
                 } else {
                     run_producer(&cfg, &effect, cols, rows, cell_aspect, snapshot, generation, stop, wakeup, literal_text.as_deref())
-                }
+                };
+                crate::frame_handoff::set_current_plane_channel(None);
+                crate::frame_handoff::set_current_fingerprint(None);
+                crate::occlusion::set_current(None);
+                result
             })?
         };
         log_dbg(&format!("omarchy-ttfx-layer: {effect}"));
-        while (opts.interactive_matrix || opts.interactive_eye || opts.interactive_tunnel) && !finished() && !producer.is_finished() {
-            wait_until(Duration::from_millis(100), || finished() || producer.is_finished());
+        if opts.interactive_matrix || opts.interactive_eye || opts.interactive_tunnel {
+            main_wake.wait(None, || finished() || producer.is_finished());
+        } else {
+            main_wake.wait(Some(opts.rotate), || finished() || producer.is_finished());
         }
-        if !opts.interactive_matrix && !opts.interactive_eye && !opts.interactive_tunnel { wait_until(opts.rotate, || finished() || producer.is_finished()); }
         producer_stop.store(true, Ordering::Release);
+        crate::occlusion::notify_stop();
         match producer.join() {
             Ok(Err(error)) => {
                 log_dbg(&format!("omarchy-ttfx-layer: {effect} failed: {error:#}"));
                 // A broken effect must not spin: give the next one a moment.
-                wait_until(Duration::from_secs(1), finished);
+                main_wake.wait(Some(Duration::from_secs(1)), finished);
             }
             Err(_) => log_dbg(&format!("omarchy-ttfx-layer: {effect} panicked")),
             Ok(Ok(())) => {}
@@ -434,7 +539,10 @@ pub fn run(args: &[String]) -> Result<()> {
 
     // SIGTERM or the compositor closed the layer: tear the surface down and exit.
     layer_stop.store(true, Ordering::Release);
+    wakeup.wake_raw();
+    crate::occlusion::notify_stop();
     if let Some(tracker) = pointer_tracker { let _ = tracker.join(); }
+    crate::occlusion::set_current(None);
     let _ = wakeup.drain();
     match layer.join() {
         Ok(Ok(())) => Ok(()),

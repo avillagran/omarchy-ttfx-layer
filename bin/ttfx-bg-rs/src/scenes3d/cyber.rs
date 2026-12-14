@@ -44,33 +44,93 @@ fn level(bps: f32) -> f32 {
 /// stay true under perspective: windows and grids do not swim.
 fn poly(cv: &mut Canvas, pts: &[(V, [f32; 3])], paint: &mut impl FnMut([f32; 3], f32) -> Option<(char, Color)>) {
     const CLIP: f32 = NEAR * 2.;
-    let mut out: Vec<(V, [f32; 3])> = Vec::with_capacity(pts.len() + 2);
+    const MAX_VERTS: usize = 8;
+    let mut out = [([0f32; 3], [0f32; 3]); MAX_VERTS];
+    let mut n_out = 0usize;
     for i in 0..pts.len() {
         let (a, aa) = (cv.cam.view(pts[i].0), pts[i].1);
         let j = (i + 1) % pts.len();
         let (b, ba) = (cv.cam.view(pts[j].0), pts[j].1);
         let (ina, inb) = (a[2] >= CLIP, b[2] >= CLIP);
-        if ina {
-            out.push((a, aa));
+        if ina && n_out < MAX_VERTS {
+            out[n_out] = (a, aa);
+            n_out += 1;
         }
-        if ina != inb {
+        if ina != inb && n_out < MAX_VERTS {
             let t = (CLIP - a[2]) / (b[2] - a[2]);
             let l = |x: f32, y: f32| x + (y - x) * t;
-            out.push(([l(a[0], b[0]), l(a[1], b[1]), CLIP], [l(aa[0], ba[0]), l(aa[1], ba[1]), l(aa[2], ba[2])]));
+            out[n_out] = ([l(a[0], b[0]), l(a[1], b[1]), CLIP], [l(aa[0], ba[0]), l(aa[1], ba[1]), l(aa[2], ba[2])]);
+            n_out += 1;
         }
     }
-    if out.len() < 3 {
+    if n_out < 3 {
         return;
     }
-    let mut vx = Vec::with_capacity(out.len());
-    for &(v, a) in &out {
+    let mut vx = [Vx { x: 0., y: 0., w: 0., a: [0.; 3] }; MAX_VERTS];
+    for (dst, &(v, a)) in vx[..n_out].iter_mut().zip(&out[..n_out]) {
         let Some((x, y, z)) = cv.cam.screen(v) else { return };
         let w = 1. / z;
-        vx.push(Vx { x, y, w, a: [a[0] * w, a[1] * w, a[2] * w] });
+        *dst = Vx { x, y, w, a: [a[0] * w, a[1] * w, a[2] * w] };
     }
     let mut wrap = |a: [f32; 3], d: f32| paint([a[0] * d, a[1] * d, a[2] * d], d);
-    for i in 1..vx.len() - 1 {
+    for i in 1..n_out - 1 {
         cv.tri(vx[0], vx[i], vx[i + 1], &mut wrap);
+    }
+}
+
+/// Near-clips a flat polygon to `CLIP = NEAR * 2.0` and emits pre-projected
+/// perspective-weighted vertices `(u*w, v*w, 0)` for the Pass-1 cell-mesh GPU shader.
+fn poly_gpu(
+    cam: &Cam,
+    pts: &[(V, [f32; 2])],
+    tag: u32,
+    verts: &mut Vec<crate::gpu_scene::SceneVert>,
+    indices: &mut Vec<u32>,
+) {
+    const CLIP: f32 = NEAR * 2.;
+    const MAX_VERTS: usize = 8;
+    let mut out = [([0f32; 3], [0f32; 2]); MAX_VERTS];
+    let mut n_out = 0usize;
+    for i in 0..pts.len() {
+        let (a, aa) = (cam.view(pts[i].0), pts[i].1);
+        let j = (i + 1) % pts.len();
+        let (b, ba) = (cam.view(pts[j].0), pts[j].1);
+        let (ina, inb) = (a[2] >= CLIP, b[2] >= CLIP);
+        if ina && n_out < MAX_VERTS {
+            out[n_out] = (a, aa);
+            n_out += 1;
+        }
+        if ina != inb && n_out < MAX_VERTS {
+            let t = (CLIP - a[2]) / (b[2] - a[2]);
+            let l = |x: f32, y: f32| x + (y - x) * t;
+            out[n_out] = ([l(a[0], b[0]), l(a[1], b[1]), CLIP], [l(aa[0], ba[0]), l(aa[1], ba[1])]);
+            n_out += 1;
+        }
+    }
+    if n_out < 3 {
+        return;
+    }
+    let base = verts.len() as u32;
+    let mut pushed = 0u32;
+    for &(v, a) in &out[..n_out] {
+        let Some((x, y, z)) = cam.screen(v) else {
+            verts.truncate(base as usize);
+            return;
+        };
+        let w = 1. / z;
+        verts.push(crate::gpu_scene::SceneVert {
+            x,
+            y,
+            w,
+            a0: a[0] * w,
+            a1: a[1] * w,
+            a2: 0.0,
+            tag,
+        });
+        pushed += 1;
+    }
+    for i in 1..pushed - 1 {
+        indices.extend_from_slice(&[base, base + i, base + i + 1]);
     }
 }
 
@@ -525,6 +585,7 @@ pub(crate) struct NeonCity {
     gaze: (f32, f32),
     cursor: bool,
     bass: f32,
+    lots_scratch: std::cell::RefCell<Vec<Lot>>,
     pulse: Pulse,
     rng: Rng,
 }
@@ -573,6 +634,7 @@ impl NeonCity {
             gaze: (0., 0.),
             cursor: false,
             bass: 0.,
+            lots_scratch: std::cell::RefCell::new(Vec::new()),
             pulse: Pulse::default(),
             rng,
         };
@@ -668,9 +730,27 @@ impl NeonCity {
         }
     }
     fn draw(&self, cv: &mut Canvas, sound: &Sound) {
+        self.draw_with(
+            cv,
+            sound,
+            crate::gpu_scene::gpu_active(crate::gpu_scene::SceneKind::NeonAvenue),
+        );
+    }
+    #[cfg(test)]
+    pub(super) fn draw_reference(&self, cv: &mut Canvas, sound: &Sound) {
+        self.draw_with(cv, sound, false);
+    }
+    #[cfg(test)]
+    pub(super) fn draw_gpu(&self, cv: &mut Canvas, sound: &Sound) {
+        self.draw_with(cv, sound, true);
+    }
+    fn draw_with(&self, cv: &mut Canvas, sound: &Sound, gpu: bool) {
         let t = self.time;
         let (eye, target) = self.eye();
         cv.cam = Cam::look(eye, target, 1.15, cv.cols, cv.rows, cv.cam.aspect);
+        if gpu {
+            cv.r.export_depth_with_scale(crate::gpu_scene::DEPTH_SCALE_NEON);
+        }
         draw_sky(cv, &self.stars, t, sound.treble * 0.4);
         if self.bolt > 0.05 {
             self.lightning(cv);
@@ -679,7 +759,9 @@ impl NeonCity {
         let first = ((self.z - LOT) / BLOCK).floor() as i64 * LOTS;
         let last = (far / BLOCK).ceil() as i64 * LOTS;
         // Every lot in range, two per index: the street looks its neon up.
-        let lots: Vec<Lot> = (first..last).flat_map(|i| [lot(i, -1.), lot(i, 1.)]).collect();
+        let mut lots = self.lots_scratch.borrow_mut();
+        lots.clear();
+        lots.extend((first..last).flat_map(|i| [lot(i, -1.), lot(i, 1.)]));
         let spot = under(cv, self.gaze);
         let hack = if self.cursor { Self::pick(&lots, eye, cv.cam.ray(spot.0, spot.1)) } else { None };
         // Where each beat's wave of light has got to, and how bright.
@@ -687,13 +769,144 @@ impl NeonCity {
         for (f, &age) in fronts.iter_mut().zip(&self.waves) {
             *f = (self.z + 4. + age * 48., 1. - age / 3.5);
         }
-        // Nearest first: the depth test then spares the shading of
-        // everything they hide.
-        for l in lots.iter().filter(|l| l.z1 > self.z - 1. && l.z0 < far) {
-            let touched = hack.as_ref().filter(|h| h.i == l.i && h.side == l.side).map(|h| h.p);
-            self.building(cv, l, sound, &fronts, touched);
+        if gpu {
+            let lot_count = lots.len();
+            let mut lot_texels = vec![0.0f32; lot_count * 2 * 4];
+            for (idx, l) in lots.iter().enumerate() {
+                let r0 = idx * 4;
+                lot_texels[r0] = l.neon.0 as f32;
+                lot_texels[r0 + 1] = l.neon.1 as f32;
+                lot_texels[r0 + 2] = l.neon.2 as f32;
+                lot_texels[r0 + 3] = l.h;
+                let r1 = (lot_count + idx) * 4;
+                lot_texels[r1] = l.z0;
+                lot_texels[r1 + 1] = l.seed as f32;
+                lot_texels[r1 + 2] = l.board.map_or(-1.0, |k| k as f32);
+                lot_texels[r1 + 3] = 0.0;
+            }
+            let mut verts = Vec::with_capacity(lot_count * 8 + 64);
+            let mut indices = Vec::with_capacity(lot_count * 12 + 96);
+            let mut scan = [0.0f32, 0.0, -1.0, 0.0];
+            for (lot_idx, l) in lots.iter().enumerate() {
+                if !(l.z1 > self.z - 1. && l.z0 < far) {
+                    continue;
+                }
+                let touched = hack.as_ref().filter(|h| h.i == l.i && h.side == l.side).map(|h| h.p);
+                if let Some(p) = touched {
+                    scan = [p[2] - l.z0, p[1], lot_idx as f32, 0.0];
+                }
+                let (x0, x1) = (l.face, l.back);
+                let (z0, z1) = (l.z0, l.z1);
+                let h = l.h;
+                let front_tag = ((lot_idx as u32) << 2) | 1;
+                poly_gpu(
+                    &cv.cam,
+                    &[([x0, 0., z0], [0., 0.]), ([x0, 0., z1], [z1 - z0, 0.]), ([x0, h, z1], [z1 - z0, h]), ([x0, h, z0], [0., h])],
+                    front_tag,
+                    &mut verts,
+                    &mut indices,
+                );
+                if cv.cam.pos[2] < z0 {
+                    let end_tag = ((lot_idx as u32) << 2) | 3;
+                    poly_gpu(
+                        &cv.cam,
+                        &[([x0, 0., z0], [0., 0.]), ([x1, 0., z0], [(x1 - x0).abs(), 0.]), ([x1, h, z0], [(x1 - x0).abs(), h]), ([x0, h, z0], [0., h])],
+                        end_tag,
+                        &mut verts,
+                        &mut indices,
+                    );
+                }
+                self.building_sparse(cv, l, sound, touched);
+            }
+            // Street quads (tag = 0 -> MATERIAL_NEON_STREET).
+            let (sz0, sz1) = (self.z - 1., self.z + 190.);
+            let corridor = STREET + 3.0;
+            let mut quad_gpu = |x0: f32, x1: f32, za: f32, zb: f32| {
+                poly_gpu(
+                    &cv.cam,
+                    &[([x0, 0., za], [x0, za]), ([x1, 0., za], [x1, za]), ([x1, 0., zb], [x1, zb]), ([x0, 0., zb], [x0, zb])],
+                    0,
+                    &mut verts,
+                    &mut indices,
+                );
+            };
+            quad_gpu(-corridor, corridor, sz0, sz1);
+            let first_block = (sz0 / BLOCK).floor() as i64;
+            let last_block = (sz1 / BLOCK).floor() as i64;
+            let w = 80.;
+            for block in first_block..=last_block {
+                let cz0 = (block as f32 * BLOCK + LOT * LOTS as f32 - 0.35).max(sz0);
+                let cz1 = ((block + 1) as f32 * BLOCK + 0.35).min(sz1);
+                if cz0 < cz1 {
+                    quad_gpu(-w, -corridor, cz0, cz1);
+                    quad_gpu(corridor, w, cz0, cz1);
+                }
+            }
+            let lit = 0.18 + self.load.total * 0.6 + self.load.mem * 0.1;
+            let pulse = 0.55 + sound.bass * 0.7;
+            let far_windows = 1.1 * (cv.cam.f * cv.cam.aspect) / 1.3;
+            let glow = 0.7 + sound.bass * 0.6 + self.bolt;
+            let wt = mix((8, 7, 17), (60, 52, 105), self.bolt * 0.6);
+            let wd = scale(wt, 0.5);
+            let gr = mix((40, 36, 70), (110, 100, 170), self.bolt * 0.6);
+            let mut waves = [[0.0f32; 2]; crate::gpu_scene::MAX_NEON_WAVES];
+            let wave_count = self.waves.len().min(crate::gpu_scene::MAX_NEON_WAVES);
+            for (dst, &(fz, k)) in waves.iter_mut().zip(&fronts[..wave_count]) {
+                *dst = [fz, k];
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix_u32 = |v: u32| {
+                h ^= v as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix_u32(cv.cols as u32);
+            mix_u32(cv.rows as u32);
+            for v in [cv.cam.pos, cv.cam.fwd, cv.cam.right, cv.cam.up].iter().flatten() {
+                mix_u32(v.to_bits());
+            }
+            for v in [self.z, self.time, lit, pulse, sound.bass, sound.treble, self.glitch, self.bolt, scan[0], scan[1], scan[2]] {
+                mix_u32(v.to_bits());
+            }
+            mix_u32(wave_count as u32);
+            for wv in &waves[..wave_count] {
+                mix_u32(wv[0].to_bits());
+                mix_u32(wv[1].to_bits());
+            }
+            mix_u32(verts.len() as u32);
+            mix_u32(indices.len() as u32);
+            crate::gpu_scene::stage(crate::gpu_scene::GpuSceneFrame::NeonAvenue(
+                crate::gpu_scene::NeonAvenueGpuFrame {
+                    cols: cv.cols as u32,
+                    rows: cv.rows as u32,
+                    near: NEAR * 2.0,
+                    depth_scale: crate::gpu_scene::DEPTH_SCALE_NEON,
+                    time: t,
+                    params0: [lit, pulse, sound.bass, sound.treble],
+                    params1: [self.glitch, self.bolt, far_windows, glow],
+                    wall_tone: [wt.0 as f32, wt.1 as f32, wt.2 as f32],
+                    wall_dim: [wd.0 as f32, wd.1 as f32, wd.2 as f32],
+                    ground: [gr.0 as f32, gr.1 as f32, gr.2 as f32],
+                    scan,
+                    first_lot: first as i32,
+                    lot_count: lot_count as u32,
+                    wave_count: wave_count as u32,
+                    waves,
+                    lot_texels,
+                    verts,
+                    indices,
+                    print: h.max(1),
+                },
+            ));
+        } else {
+            // Nearest first: the depth test then spares the shading of
+            // everything they hide.
+            for l in lots.iter().filter(|l| l.z1 > self.z - 1. && l.z0 < far) {
+                let touched = hack.as_ref().filter(|h| h.i == l.i && h.side == l.side).map(|h| h.p);
+                self.building(cv, l, sound, &fronts, touched);
+            }
+            self.street(cv, &lots, first, sound);
         }
-        self.street(cv, &lots, first, sound);
+        drop(lots);
         self.holograms(cv, sound, far);
         let fog = |d: f32| (-d / 80.).exp();
         for c in &self.cars {
@@ -814,8 +1027,34 @@ impl NeonCity {
                 dry
             }
         };
+        // Clip the street to the visible avenue corridor (STREET + max building
+        // setback) plus cross-street wings so buildings do not depth-reject
+        // ~2/3 of a giant +-80 quad.
+        let mut quad = |x0: f32, x1: f32, za: f32, zb: f32| {
+            poly(
+                cv,
+                &[
+                    ([x0, 0., za], [x0, za, 0.]),
+                    ([x1, 0., za], [x1, za, 0.]),
+                    ([x1, 0., zb], [x1, zb, 0.]),
+                    ([x0, 0., zb], [x0, zb, 0.]),
+                ],
+                &mut paint,
+            );
+        };
+        let corridor = STREET + 3.0;
+        quad(-corridor, corridor, z0, z1);
+        let first_block = (z0 / BLOCK).floor() as i64;
+        let last_block = (z1 / BLOCK).floor() as i64;
         let w = 80.;
-        poly(cv, &[([-w, 0., z0], [-w, z0, 0.]), ([w, 0., z0], [w, z0, 0.]), ([w, 0., z1], [w, z1, 0.]), ([-w, 0., z1], [-w, z1, 0.])], &mut paint);
+        for block in first_block..=last_block {
+            let cz0 = (block as f32 * BLOCK + LOT * LOTS as f32 - 0.35).max(z0);
+            let cz1 = ((block + 1) as f32 * BLOCK + 0.35).min(z1);
+            if cz0 < cz1 {
+                quad(-w, -corridor, cz0, cz1);
+                quad(corridor, w, cz0, cz1);
+            }
+        }
     }
     fn building(&self, cv: &mut Canvas, l: &Lot, sound: &Sound, fronts: &[(f32, f32)], touched: Option<V>) {
         let t = self.time;
@@ -831,6 +1070,7 @@ impl NeonCity {
         let glitch = self.glitch;
         let treble = sound.treble;
         let wall_tone = mix((8, 7, 17), (60, 52, 105), self.bolt * 0.6);
+        let wall_dim = scale(wall_tone, 0.5);
         // Beyond this a window is under 1.3 cells wide.
         let far_windows = 1.1 * f / 1.3;
         // Only the waves passing this lot matter to its windows.
@@ -851,7 +1091,7 @@ impl NeonCity {
             if fog < 0.03 {
                 return Some((' ', (0, 0, 0)));
             }
-            let wall = || Some(('█', scale(wall_tone, fog.max(0.5))));
+            let wall = || Some(('█', if fog <= 0.5 { wall_dim } else { scale(wall_tone, fog) }));
             // The shop front: a neon band at street level.
             if (2.3..2.7).contains(&v) {
                 return Some(('▀', scale(neon, (0.45 + 0.55 * pulse) * fog.max(0.2))));
@@ -935,6 +1175,21 @@ impl NeonCity {
         if cv.cam.pos[2] < z0 {
             poly(cv, &[([x0, 0., z0], [0., 0., 1.]), ([x1, 0., z0], [(x1 - x0).abs(), 0., 1.]), ([x1, h, z0], [(x1 - x0).abs(), h, 1.]), ([x0, h, z0], [0., h, 1.])], &mut paint);
         }
+        self.building_sparse(cv, l, sound, touched);
+    }
+    /// Sparse per-building overlays (neon edges, antennas, signs, billboard text)
+    /// drawn on the CPU raster in both CPU and GPU routes.
+    fn building_sparse(&self, cv: &mut Canvas, l: &Lot, sound: &Sound, touched: Option<V>) {
+        let t = self.time;
+        let pulse = 0.55 + sound.bass * 0.7;
+        let f = cv.cam.f * cv.cam.aspect;
+        let neon = l.neon;
+        let h = l.h;
+        let seed = l.seed;
+        let (x0, x1) = (l.face, l.back);
+        let (z0, z1) = (l.z0, l.z1);
+        let board = l.board.map(|k| (1.0f32, LOT - 1.7, h - 9., h - 4., k));
+        let treble = sound.treble;
         let d = (z0 - self.z).max(1.);
         let fog = (-d / 80.).exp();
         // Far edges and signs only crowd the vanishing point.
@@ -1347,6 +1602,7 @@ pub(crate) struct Silicon {
     sparks: Vec<Mote>,
     rings: Vec<f32>,
     cores: Vec<Core>,
+    core_src_len: usize,
     /// The copper lights up on a beat and fades.
     zap: f32,
     clock: f32,
@@ -1406,6 +1662,7 @@ impl Silicon {
             }
         }
         let load = SysLoad::new();
+        let core_src_len = load.cores.len();
         let cores = arrange(&SysLoad::groups(&load.cores, 16), 0.);
         Self {
             load,
@@ -1418,6 +1675,7 @@ impl Silicon {
             sparks: vec![],
             rings: vec![],
             cores,
+            core_src_len,
             zap: 0.,
             clock: 0.,
             bass: 0.,
@@ -1436,7 +1694,25 @@ impl Silicon {
         self.load.step(dt);
         self.disk.step(dt);
         self.net.step(dt);
-        self.cores = arrange(&SysLoad::groups(&self.load.cores, 16), sound.bass);
+        if self.load.cores.len() != self.core_src_len {
+            self.core_src_len = self.load.cores.len();
+            self.cores = arrange(&SysLoad::groups(&self.load.cores, 16), sound.bass);
+        } else {
+            let values = &self.load.cores;
+            if values.len() <= 16 {
+                for (core, &v) in self.cores.iter_mut().zip(values.iter()) {
+                    core.v = v;
+                    core.hi[1] = 0.55 + 0.15 + v * 2.6 + sound.bass * (0.2 + v * 0.5);
+                }
+            } else {
+                let run = values.len().div_ceil(16);
+                for (core, chunk) in self.cores.iter_mut().zip(values.chunks(run)) {
+                    let v = chunk.iter().sum::<f32>() / chunk.len() as f32;
+                    core.v = v;
+                    core.hi[1] = 0.55 + 0.15 + v * 2.6 + sound.bass * (0.2 + v * 0.5);
+                }
+            }
+        }
         self.clock += dt * (1.5 + sound.bass * 3.);
         let beat = self.pulse.hit(sound.bass, dt);
         if let Some(k) = beat {
@@ -1693,6 +1969,34 @@ impl Silicon {
 
 // ================================================================= hooks
 impl NeonCity {
+    #[cfg(test)]
+    pub(super) fn busy_for_test() -> Self {
+        let mut s = Self::new();
+        s.rng = Rng(1337);
+        s.z = 120.5;
+        s.time = 14.25;
+        s.load.total = 0.62;
+        s.load.mem = 0.54;
+        s.cars.clear();
+        for _ in 0..35 {
+            let car = s.car(true);
+            s.cars.push(car);
+        }
+        let beat = Sound { bass: 0.85, treble: 0.6 };
+        let quiet = Sound { bass: 0.08, treble: 0.2 };
+        for i in 0..90 {
+            let sound = if i % 15 < 5 { &beat } else { &quiet };
+            s.step(1. / 30., sound, Some((0.62, -0.15)), (0.62, -0.15));
+        }
+        if s.waves.is_empty() {
+            s.waves.push(0.45);
+            s.waves.push(1.35);
+        }
+        s.glitch = 0.45;
+        s.bolt = 0.4;
+        s.bolt_seed = 424242;
+        s
+    }
     pub(super) fn tick(&mut self, dt: f32, sound: &Sound, cursor: Option<(f32, f32)>, gaze: (f32, f32)) {
         self.step(dt, sound, cursor, gaze)
     }
@@ -1794,7 +2098,7 @@ mod tests {
             r.recycle(&mut out);
             let ys: std::collections::BTreeSet<_> = out.iter().map(|c| c.y).collect();
             assert_eq!(ys.len(), tall, "{rows} rows: text {} rows tall", ys.len());
-            assert!(*ys.iter().max().unwrap() < rows - 1, "a row of margin below");
+            assert!(usize::from(*ys.iter().max().unwrap()) < rows - 1, "a row of margin below");
         }
     }
 

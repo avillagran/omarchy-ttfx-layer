@@ -42,6 +42,18 @@ pub(super) trait Play {
     fn resize(&mut self, kit: &Kit);
     fn step(&mut self, kit: &Kit);
     fn draw(&self, r: &mut Raster, kit: &Kit);
+    /// Optional direct-to-`CellPlane` fast path for scenes with retained
+    /// incremental shading. Returns `Some(print)` if it populated `plane`
+    /// directly (bit-exact with `draw` + `Raster::recycle_visible_to_plane_with_print`).
+    fn draw_plane(
+        &self,
+        _kit: &Kit,
+        _mask: Option<&std::sync::Arc<crate::occlusion::VisibleMask>>,
+        _plane: &mut crate::frame_handoff::CellPlane,
+        _table: &mut crate::frame_handoff::GlyphTable,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 /// What every toy reads each frame. Positions are in cells (x in columns, y
@@ -431,6 +443,20 @@ impl Sandbox {
             return;
         }
         self.toy.draw(r, &self.kit);
+    }
+    pub(super) fn draw_plane(
+        &self,
+        cols: usize,
+        rows: usize,
+        mask: Option<&std::sync::Arc<crate::occlusion::VisibleMask>>,
+        plane: &mut crate::frame_handoff::CellPlane,
+        table: &mut crate::frame_handoff::GlyphTable,
+    ) -> Option<u64> {
+        if self.sized != (cols, rows) || cols == 0 || rows == 0 {
+            return None;
+        }
+        let mask = mask.filter(|m| m.dims() == (cols, rows));
+        self.toy.draw_plane(&self.kit, mask, plane, table)
     }
 }
 

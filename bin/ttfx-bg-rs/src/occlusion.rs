@@ -27,19 +27,70 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Without the plugin, a monitor whose windows leave less than this share of
 /// it on show counts as covered.
 pub const COVERED_VISIBLE: f64 = 0.10;
 
-const RECHECK: Duration = Duration::from_secs(3);
-const PAUSED_POLL: Duration = Duration::from_millis(200);
+/// Periodic recheck while connected to `.socket2.sock` (for DPMS/lock changes
+/// that emit no socket event).
+const RECHECK: Duration = Duration::from_secs(15);
+/// Retry cadence while disconnected from `.socket2.sock`.
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 
-fn hidden() -> &'static Mutex<HashSet<String>> {
+fn hidden_set() -> &'static Mutex<HashSet<String>> {
     static HIDDEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     HIDDEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn hidden_cv() -> &'static Condvar {
+    static CV: OnceLock<Condvar> = OnceLock::new();
+    CV.get_or_init(Condvar::new)
+}
+
+type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct WakeupRegistry {
+    next_id: u64,
+    callbacks: Vec<(u64, WakeupCallback)>,
+}
+
+fn wakeups() -> &'static Mutex<WakeupRegistry> {
+    static WAKEUPS: OnceLock<Mutex<WakeupRegistry>> = OnceLock::new();
+    WAKEUPS.get_or_init(|| Mutex::new(WakeupRegistry { next_id: 1, callbacks: Vec::new() }))
+}
+
+/// Unregisters a wakeup callback when dropped.
+pub struct WakeupGuard(u64);
+
+impl Drop for WakeupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = wakeups().lock() {
+            reg.callbacks.retain(|(id, _)| *id != self.0);
+        }
+    }
+}
+
+/// Register a callback invoked whenever visibility or `opaque_visible_rects`
+/// (`rects_gen`) changes on any monitor.
+pub fn register_wakeup(cb: WakeupCallback) -> WakeupGuard {
+    let mut reg = wakeups().lock().unwrap_or_else(|e| e.into_inner());
+    let id = reg.next_id;
+    reg.next_id = reg.next_id.wrapping_add(1).max(1);
+    reg.callbacks.push((id, cb));
+    WakeupGuard(id)
+}
+
+fn notify_wakeups() {
+    let list: Vec<WakeupCallback> = wakeups()
+        .lock()
+        .map(|reg| reg.callbacks.iter().map(|(_, cb)| cb.clone()).collect())
+        .unwrap_or_default();
+    for cb in list {
+        cb();
+    }
 }
 
 thread_local! {
@@ -49,6 +100,11 @@ thread_local! {
 /// Bind the calling producer thread to a monitor connector (e.g. "eDP-1").
 pub fn set_current(connector: Option<String>) {
     MONITOR.with(|m| *m.borrow_mut() = connector);
+}
+
+/// The monitor connector bound to the calling thread, if any.
+pub fn current_monitor() -> Option<String> {
+    MONITOR.with(|m| m.borrow().clone())
 }
 
 fn covered() -> &'static Mutex<HashSet<String>> {
@@ -78,6 +134,16 @@ fn views() -> &'static Mutex<HashMap<String, MonitorView>> {
 }
 
 static RECTS_GEN: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped after `views()` updates visible rectangles or
+/// the monitor set so `wl_layer` can skip locking `views()` when unchanged.
+static VIEW_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Generation counter bumped whenever any monitor's visible rectangles or
+/// monitor membership changes.
+#[allow(dead_code)]
+pub fn view_generation() -> u64 {
+    VIEW_GEN.load(Ordering::Acquire)
+}
 
 /// The view of a monitor by connector name, if Hyprland reported one.
 pub fn view_of(connector: &str) -> Option<MonitorView> {
@@ -99,6 +165,42 @@ pub fn boxes_contain(boxes: &[[f32; 4]], x: f32, y: f32) -> bool {
 /// the plugin is absent).
 pub fn point_over_window(x_norm: f32, y_norm: f32) -> bool {
     current_view().is_some_and(|v| boxes_contain(&v.windows, x_norm, y_norm))
+}
+
+/// Fraction of the output left unoccluded (`0.0..=1.0`) for `view`.
+/// Uses `opaque_visible_rects` when the Hyprland plugin provides them, else
+/// `1.0 - union_area(windows)` in the client-list fallback.
+pub fn unoccluded_fraction_of(view: &MonitorView) -> f64 {
+    let to_boxes = |rects: &[[f32; 4]]| -> Vec<[f64; 4]> {
+        rects
+            .iter()
+            .filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.)
+            .map(|r| {
+                let x0 = (r[0] as f64).clamp(0., 1.);
+                let y0 = (r[1] as f64).clamp(0., 1.);
+                let x1 = ((r[0] + r[2]) as f64).clamp(0., 1.);
+                let y1 = ((r[1] + r[3]) as f64).clamp(0., 1.);
+                [x0, y0, x1, y1]
+            })
+            .filter(|b| b[2] > b[0] && b[3] > b[1])
+            .collect()
+    };
+    if let Some(rects) = view.opaque_visible_rects.as_ref() {
+        if rects.is_empty() {
+            return 0.0;
+        }
+        return union_area(&to_boxes(rects)).clamp(0.0, 1.0);
+    }
+    if view.windows.is_empty() {
+        return 1.0;
+    }
+    (1.0 - union_area(&to_boxes(&view.windows))).clamp(0.0, 1.0)
+}
+
+/// Fraction of the calling producer's monitor left unoccluded (`0.0..=1.0`).
+/// Returns `1.0` when unbound or without Hyprland state.
+pub fn unoccluded_fraction() -> f64 {
+    current_view().map_or(1.0, |v| unoccluded_fraction_of(&v))
 }
 
 /// Whether the user is working in an application window rather than on the
@@ -236,7 +338,18 @@ fn current_in(set: &Mutex<HashSet<String>>) -> bool {
 }
 
 fn current_hidden() -> bool {
-    current_in(hidden())
+    current_in(hidden_set())
+}
+
+/// True while the calling thread's bound monitor is hidden. Unbound threads
+/// are never hidden.
+pub fn hidden() -> bool {
+    current_hidden()
+}
+
+/// True while a specific monitor connector is hidden.
+pub fn monitor_hidden(connector: &str) -> bool {
+    hidden_set().lock().map(|h| h.contains(connector)).unwrap_or(false)
 }
 
 /// True while windows cover the calling producer's monitor. Unbound threads,
@@ -245,19 +358,35 @@ pub fn current_covered() -> bool {
     current_in(covered())
 }
 
+/// Wake all threads currently blocked in `wait_while_hidden` (e.g. after
+/// setting a `stop` flag to true). Acquires the hidden mutex so no wakeup can
+/// be lost between a waiter checking `stop` and entering `Condvar::wait`.
+pub fn notify_stop() {
+    let _guard = hidden_set().lock();
+    hidden_cv().notify_all();
+}
+
 /// Block the producer while its monitor is hidden. Returns at once when
 /// visible or when `stop` is set.
 pub fn wait_while_hidden(stop: &AtomicBool) {
+    let Some(name) = current_monitor() else { return };
+    let mut guard = match hidden_set().lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let mut logged = false;
-    while !stop.load(Ordering::Relaxed) && current_hidden() {
+    while !stop.load(Ordering::Acquire) && guard.contains(&name) {
         if !logged {
             logged = true;
-            MONITOR.with(|m| eprintln!("paused on {}", m.borrow().as_deref().unwrap_or("?")));
+            eprintln!("paused on {name}");
         }
-        std::thread::sleep(PAUSED_POLL);
+        guard = match hidden_cv().wait(guard) {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
     }
     if logged {
-        MONITOR.with(|m| eprintln!("resumed on {}", m.borrow().as_deref().unwrap_or("?")));
+        eprintln!("resumed on {name}");
     }
 }
 
@@ -524,27 +653,48 @@ fn apply(snapshot: Snapshot) {
             });
         }
     }
+    let mut rects_changed = false;
     if let Ok(mut current) = views().lock() {
-        assign_gens(&current, &mut fresh);
+        rects_changed = assign_gens(&current, &mut fresh);
         *current = fresh;
     }
-    if let Ok(mut current) = hidden().lock() {
-        *current = next;
+    if rects_changed {
+        VIEW_GEN.fetch_add(1, Ordering::Release);
+    }
+    let mut hidden_changed = false;
+    if let Ok(mut current) = hidden_set().lock() {
+        if *current != next {
+            *current = next;
+            hidden_changed = true;
+        }
     }
     if let Ok(mut current) = covered().lock() {
         *current = under;
+    }
+    if hidden_changed {
+        hidden_cv().notify_all();
+    }
+    if hidden_changed || rects_changed {
+        notify_wakeups();
     }
 }
 
 /// Keep each monitor's generation while its rectangles stay the same; give
 /// it a new, larger one (process-wide monotonic) when they change.
-fn assign_gens(current: &HashMap<String, MonitorView>, fresh: &mut HashMap<String, MonitorView>) {
+/// Returns true if any monitor's visible rectangles changed or monitors were
+/// added/removed.
+fn assign_gens(current: &HashMap<String, MonitorView>, fresh: &mut HashMap<String, MonitorView>) -> bool {
+    let mut changed = current.len() != fresh.len();
     for (name, view) in fresh.iter_mut() {
         view.rects_gen = match current.get(name) {
             Some(old) if old.opaque_visible_rects == view.opaque_visible_rects => old.rects_gen,
-            _ => RECTS_GEN.fetch_add(1, Ordering::Relaxed) + 1,
+            _ => {
+                changed = true;
+                RECTS_GEN.fetch_add(1, Ordering::Relaxed) + 1
+            }
         };
     }
+    changed
 }
 
 fn refresh(dir: &std::path::Path) {
@@ -572,7 +722,7 @@ pub fn start() {
         let spawned = std::thread::Builder::new().name("ttfx-occlusion".into()).spawn(move || loop {
             refresh(&dir);
             let Ok(stream) = UnixStream::connect(dir.join(".socket2.sock")) else {
-                std::thread::sleep(RECHECK);
+                std::thread::sleep(RECONNECT_BACKOFF);
                 continue;
             };
             let _ = stream.set_read_timeout(Some(RECHECK));
@@ -828,11 +978,83 @@ mod tests {
 
     #[test]
     fn hidden_monitor_blocks_until_stop() {
-        hidden().lock().unwrap().insert("TEST-1".into());
+        hidden_set().lock().unwrap().insert("TEST-1".into());
         set_current(Some("TEST-1".into()));
         let stop = AtomicBool::new(true);
         wait_while_hidden(&stop);
         set_current(None);
-        hidden().lock().unwrap().remove("TEST-1");
+        hidden_set().lock().unwrap().remove("TEST-1");
+    }
+
+    #[test]
+    fn notify_stop_wakes_condvar_immediately() {
+        hidden_set().lock().unwrap().insert("TEST-CV".into());
+        let stop = Arc::new(AtomicBool::new(false));
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || {
+            set_current(Some("TEST-CV".into()));
+            wait_while_hidden(&waiter_stop);
+            set_current(None);
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        let t0 = std::time::Instant::now();
+        stop.store(true, Ordering::Release);
+        notify_stop();
+        waiter.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(100), "condvar wake should be immediate");
+        hidden_set().lock().unwrap().remove("TEST-CV");
+    }
+
+    #[test]
+    fn wakeup_callback_fires_on_visibility_or_rect_change() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = count.clone();
+        let _guard = register_wakeup(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        let snap = Snapshot {
+            hidden: HashSet::from(["WAKE-TEST".to_string()]),
+            covered: HashSet::new(),
+            views: HashMap::new(),
+            plugin: false,
+        };
+        apply(snap);
+        assert!(count.load(Ordering::Relaxed) >= 1);
+        apply(Snapshot::default());
+    }
+
+    #[test]
+    fn unoccluded_fraction_computes_visible_area_from_plugin_rects_and_fallback_windows() {
+        // Plugin mode: 4 border strips around a 90% tiled window -> ~10% visible.
+        let tiled = MonitorView {
+            opaque_visible_rects: Some(vec![
+                [0.0, 0.0, 1.0, 0.02],
+                [0.0, 0.98, 1.0, 0.02],
+                [0.0, 0.02, 0.03, 0.96],
+                [0.97, 0.02, 0.03, 0.96],
+            ]),
+            ..MonitorView::default()
+        };
+        let frac = unoccluded_fraction_of(&tiled);
+        assert!((frac - 0.0976).abs() < 1e-4, "expected ~0.0976, got {frac}");
+
+        // Plugin mode: fully hidden.
+        let hidden = MonitorView {
+            opaque_visible_rects: Some(vec![]),
+            ..MonitorView::default()
+        };
+        assert_eq!(unoccluded_fraction_of(&hidden), 0.0);
+
+        // Fallback mode: overlapping windows covering 85% -> 15% visible.
+        let fallback = MonitorView {
+            opaque_visible_rects: None,
+            windows: vec![[0.0, 0.0, 0.5, 1.0], [0.4, 0.0, 0.45, 1.0]],
+            ..MonitorView::default()
+        };
+        let fb = unoccluded_fraction_of(&fallback);
+        assert!((fb - 0.15).abs() < 1e-4, "expected 0.15, got {fb}");
+
+        // Empty fallback -> fully visible.
+        assert_eq!(unoccluded_fraction_of(&MonitorView::default()), 1.0);
     }
 }

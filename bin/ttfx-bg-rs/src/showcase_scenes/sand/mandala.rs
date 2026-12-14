@@ -8,6 +8,7 @@
 use super::{hash, Kit, Play, SandText};
 use super::super::{mix, scale, Color, Rng};
 use crate::interactive_tunnel::Raster;
+use std::cell::RefCell;
 use std::f32::consts::{PI, TAU};
 
 const PALETTE: [Color; 8] = [
@@ -34,13 +35,31 @@ const SWEEP: f32 = 2.6;
 const HOLD: f32 = 7.;
 const FADE: f32 = 6.;
 
-/// A cell of the disc: its radius in rows and its angle in steps.
+/// A cell of the disc: its radius in rows, angle in steps, and static grain hash.
 #[derive(Clone, Copy)]
 struct Spot {
     x: i16,
     y: i16,
     r: f32,
     th: u16,
+    grain: f32,
+}
+/// Memoized `pattern()` output per spot for a fixed `(rot_steps, fold, bands_gen)`.
+#[derive(Clone, Copy, Default)]
+struct CachedPat {
+    color: Color,
+    ch: char,
+    k: f32,
+    /// Generation stamp matching `PatternCache::gen` when valid (`ch == '\0'` => `None`).
+    gen: u32,
+}
+#[derive(Default)]
+struct PatternCache {
+    key: Option<(u32, usize, u64)>,
+    gen: u32,
+    /// Spots `< non_fire_end` belong to time-independent motifs (0..=7).
+    non_fire_end: usize,
+    cells: Vec<CachedPat>,
 }
 /// One ring of the pattern.
 struct Band {
@@ -73,6 +92,10 @@ pub(super) struct Mandala {
     hole: f32,
     size: f32,
     bands: Vec<Band>,
+    /// Bumped whenever `bands` or `spots` are rebuilt so `pat_cache` invalidates.
+    bands_gen: u64,
+    /// Memoized `pattern()` per `(spot, rot_steps)` for time-independent bands.
+    pat_cache: RefCell<PatternCache>,
     /// Band per half row of radius, or 255.
     band_at: Vec<u8>,
     /// Light per half row of radius this frame: rings sent by beats.
@@ -96,7 +119,7 @@ pub(super) struct Mandala {
     sweep: Option<f32>,
     /// The time in sand: the cursor scatters it, it pours back home.
     digits: SandText,
-    shown: String,
+    shown_hm: Option<(u32, u32)>,
     motes: Vec<Mote>,
     glints: Vec<u32>,
     ink: usize,
@@ -119,6 +142,8 @@ impl Mandala {
             hole: 0.4,
             size: 1.,
             bands: vec![],
+            bands_gen: 0,
+            pat_cache: RefCell::new(PatternCache::default()),
             band_at: vec![],
             boost: vec![],
             canvas: vec![],
@@ -133,7 +158,7 @@ impl Mandala {
             flash: 0.,
             sweep: None,
             digits: SandText::new(false, true),
-            shown: String::new(),
+            shown_hm: None,
             motes: vec![],
             glints: vec![],
             ink: 0,
@@ -185,6 +210,7 @@ impl Mandala {
             let r = bin as f32 * 0.5;
             *slot = self.bands.iter().position(|b| r >= b.r0 && r < b.r1).map_or(255, |i| i as u8);
         }
+        self.bands_gen = self.bands_gen.wrapping_add(1);
     }
     /// The time, placed in a box inside the clock's hole.
     fn place_time(&mut self, kit: &Kit) {
@@ -197,7 +223,7 @@ impl Mandala {
             (bh * 2.).max(1.) as usize,
         );
         self.digits.place(kit, bounds);
-        self.shown = kit.clock(false);
+        self.shown_hm = Some((kit.hms.0, kit.hms.1));
     }
     /// The polar position of a cell: radius in rows and angle in steps.
     fn polar(&self, kit: &Kit, x: f32, y: f32) -> (f32, u32) {
@@ -428,7 +454,7 @@ impl Play for Mandala {
                 let (r, th) = self.polar(kit, x as f32, y as f32);
                 if r <= self.rmax {
                     if r >= self.hole - 0.5 {
-                        self.spots.push(Spot { x: x as i16, y: y as i16, r, th: th as u16 });
+                        self.spots.push(Spot { x: x as i16, y: y as i16, r, th: th as u16, grain: 0. });
                     }
                 } else {
                     let h = hash((x as u32).wrapping_mul(9277) ^ (y as u32).wrapping_mul(26699));
@@ -439,6 +465,9 @@ impl Play for Mandala {
             }
         }
         self.spots.sort_by(|a, b| a.r.total_cmp(&b.r));
+        for (i, sp) in self.spots.iter_mut().enumerate() {
+            sp.grain = hash(i as u32 ^ 0x5bd1e995);
+        }
         let bins = (self.rmax * 2.) as usize + 3;
         self.band_at = vec![255; bins];
         self.boost = vec![0.; bins];
@@ -470,8 +499,8 @@ impl Play for Mandala {
             }
         }
         // Each minute: sweep it all into the centre, then pour the new time.
-        let text = kit.clock(false);
-        if text != self.shown && self.sweep.is_none() {
+        let hm = (kit.hms.0, kit.hms.1);
+        if self.shown_hm != Some(hm) && self.sweep.is_none() {
             self.sweep = Some(time);
             self.flash = 0.6;
         }
@@ -490,7 +519,7 @@ impl Play for Mandala {
                     let d = self.rng.next() * 1.5;
                     (g.x, g.y) = (c.0 + a.cos() * d * kit.aspect, c.1 + a.sin() * d);
                 }
-                self.shown = text.clone();
+                self.shown_hm = Some(hm);
                 self.burst(c, 60, 14. * self.size, kit.aspect);
             }
         }
@@ -559,11 +588,12 @@ impl Play for Mandala {
         }
         // The time: scattered by the cursor and the gestures, pouring home.
         self.digits.step(kit);
+        let drag = (-dt * 2.2).exp();
         for m in &mut self.motes {
             m.x += m.vx * dt;
             m.y += m.vy * dt;
-            m.vx *= (-dt * 2.2).exp();
-            m.vy = m.vy * (-dt * 2.2).exp() + dt * 6.;
+            m.vx *= drag;
+            m.vy = m.vy * drag + dt * 6.;
             m.life -= dt;
         }
         let (w, h) = (kit.cols as f32, kit.rows as f32);
@@ -594,9 +624,53 @@ impl Play for Mandala {
         let limit = reach * keep + 0.5;
         let feather = 1.2 * self.size;
         let light = 0.62 + s.bass * 0.22 + self.flash * 0.5;
+        let has_boost = !self.waves.is_empty();
+        let has_painted = self.painted;
+        let sector = TURN / self.folds();
+        let sector_f = sector as f32;
+        let mask = r.shared_mask();
+        let mut pat_cache = self.pat_cache.borrow_mut();
+        let use_cache = squeeze.is_none();
+        if use_cache {
+            let key = (rot, self.fold, self.bands_gen);
+            if pat_cache.key != Some(key) {
+                let bands_changed = pat_cache.key.is_none_or(|(_, _, bg)| bg != self.bands_gen);
+                pat_cache.key = Some(key);
+                if bands_changed || pat_cache.cells.len() < pat_cache.non_fire_end {
+                    let non_fire_end = self
+                        .spots
+                        .iter()
+                        .position(|sp| {
+                            self.band_at
+                                .get((sp.r * 2.) as usize)
+                                .and_then(|&bi| self.bands.get(bi as usize))
+                                .is_some_and(|b| b.motif >= 8)
+                        })
+                        .unwrap_or(self.spots.len());
+                    pat_cache.non_fire_end = non_fire_end;
+                    if pat_cache.cells.len() != non_fire_end {
+                        pat_cache.cells.resize(non_fire_end, CachedPat::default());
+                    }
+                }
+                pat_cache.gen = pat_cache.gen.wrapping_add(1);
+                if pat_cache.gen == 0 {
+                    for c in &mut pat_cache.cells {
+                        c.gen = 0;
+                    }
+                    pat_cache.gen = 1;
+                }
+            }
+        }
+        let cur_gen = pat_cache.gen;
+        let non_fire_end = if use_cache { pat_cache.non_fire_end } else { 0 };
         for (i, sp) in self.spots.iter().enumerate() {
             if sp.r > limit {
                 break;
+            }
+            if let Some(m) = mask.as_deref() {
+                if !m.visible(sp.x as usize, sp.y as usize) {
+                    continue;
+                }
             }
             let (radius, th) = if squeeze.is_some() {
                 let src = sp.r / keep;
@@ -612,10 +686,20 @@ impl Play for Mandala {
             if radius < self.hole {
                 continue;
             }
-            let v = self.fold_at(th, rot);
-            let grain = hash(i as u32 ^ 0x5bd1e995);
-            let boost = self.boost.get((radius * 2.) as usize).copied().unwrap_or(0.);
-            let hand = self.drawn(radius, v, time);
+            let grain = sp.grain;
+            let boost = if has_boost {
+                self.boost.get((radius * 2.) as usize).copied().unwrap_or(0.)
+            } else {
+                0.
+            };
+            let mut v_opt = None;
+            let hand = if has_painted {
+                let v = ((th + rot) % sector) as f32 / sector_f;
+                v_opt = Some(v);
+                self.drawn(radius, v, time)
+            } else {
+                None
+            };
             let (color, ch, k) = match hand {
                 Some((c, left)) if left >= 1. => (c, '█', 1.05),
                 _ => {
@@ -626,7 +710,30 @@ impl Play for Mandala {
                             continue;
                         }
                     }
-                    match (self.pattern(radius, v, time), hand) {
+                    let pat = if i < non_fire_end {
+                        let slot = &mut pat_cache.cells[i];
+                        if slot.gen != cur_gen {
+                            let v = v_opt.unwrap_or_else(|| ((th + rot) % sector) as f32 / sector_f);
+                            match self.pattern(radius, v, time) {
+                                Some((c, ch, k)) => {
+                                    *slot = CachedPat { color: c, ch, k, gen: cur_gen };
+                                    Some((c, ch, k))
+                                }
+                                None => {
+                                    *slot = CachedPat { color: (0, 0, 0), ch: '\0', k: 0., gen: cur_gen };
+                                    None
+                                }
+                            }
+                        } else if slot.ch != '\0' {
+                            Some((slot.color, slot.ch, slot.k))
+                        } else {
+                            None
+                        }
+                    } else {
+                        let v = v_opt.unwrap_or_else(|| ((th + rot) % sector) as f32 / sector_f);
+                        self.pattern(radius, v, time)
+                    };
+                    match (pat, hand) {
                         // Fading hand-drawn sand sinks into the pattern.
                         (Some(p), Some((c, left))) => (mix(p.0, c, left), p.1, p.2 + (1.05 - p.2) * left),
                         (Some(p), None) => p,
@@ -639,6 +746,7 @@ impl Play for Mandala {
             let tone = if boost > 0.4 { mix(color, (255, 255, 255), (boost - 0.4) * 0.4) } else { color };
             r.dot(sp.x as i32, sp.y as i32, 5., ch, scale(tone, k));
         }
+        drop(pat_cache);
         for &g in &self.glints {
             if let Some(sp) = self.spots.get(g as usize) {
                 if squeeze.is_none() {
@@ -648,6 +756,11 @@ impl Play for Mandala {
         }
         // Stray grains on the table, twinkling slowly.
         for &(x, y, c, phase) in &self.table {
+            if let Some(m) = mask.as_deref() {
+                if !m.visible(x as usize, y as usize) {
+                    continue;
+                }
+            }
             let k = 0.18 + 0.14 * (time * 0.7 + phase).sin() + s.treble * 0.1;
             r.dot(x as i32, y as i32, 8., '·', scale(PALETTE[c as usize], k.max(0.05)));
         }
@@ -713,6 +826,47 @@ impl Play for Mandala {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::interactive_matrix::Sound;
+
+    #[test]
+    fn pattern_memoization_matches_uncached_draw_across_rot_and_light() {
+        let mut m = Mandala::new();
+        m.rng = Rng(0x1234_5678);
+        let mut kit = Kit {
+            cols: 120,
+            rows: 40,
+            aspect: 2.0,
+            dt: 1. / 60.,
+            reach: 1.0,
+            hms: (12, 0, 0),
+            ..Kit::default()
+        };
+        m.resize(&kit);
+        m.front = m.rmax + 1.;
+        let mut ra = Raster::new(kit.cols, kit.rows);
+        let mut rb = Raster::new(kit.cols, kit.rows);
+        let (mut a, mut b) = (vec![], vec![]);
+        for frame in 0..20 {
+            kit.time += kit.dt;
+            kit.sound = if frame % 5 == 0 { Sound { bass: 0.4, treble: 0.3 } } else { Sound::default() };
+            if frame == 6 {
+                kit.cursor = Some((70., 22.));
+            } else {
+                kit.cursor = None;
+            }
+            m.step(&kit);
+            // Draw using memoized cache.
+            m.draw(&mut ra, &kit);
+            ra.recycle_visible(&mut a);
+            // Invalidate cache and draw fresh; must be 100% cell-identical.
+            m.pat_cache.borrow_mut().key = None;
+            m.draw(&mut rb, &kit);
+            rb.recycle_visible(&mut b);
+            assert_eq!(a, b, "mandala cache mismatch at frame {frame}");
+        }
+    }
+
     #[test]
     #[ignore = "manual: writes PPM stills"]
     fn mandala_script_stills() {

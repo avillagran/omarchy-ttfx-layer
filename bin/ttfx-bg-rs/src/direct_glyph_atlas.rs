@@ -118,9 +118,7 @@ mod pixel_buffer_tests {
                 let mut atlas = DirectGlyphAtlas::new(4, 4, 9.0);
                 atlas.tile_copy = tile_copy;
                 let cells: Vec<_> = [(0, (255, 0, 0)), (1, (0, 255, 0)), (2, (0, 0, 255))]
-                    .into_iter().map(|(x, color)| DirectCell {
-                        x, y: 1, ch: '█', color, background: None, attrs: 0,
-                    }).collect();
+                    .into_iter().map(|(x, color)| DirectCell::styled(x, 1, '█', color, 0)).collect();
                 let full = atlas.rasterize_pixels(&cells, 3, 3, 10, 10, transparent).unwrap();
                 let retained = atlas.rasterize_retained_pixels(&cells, 3, 3, 10, 10, transparent).unwrap();
                 assert_eq!(retained.pixels, full);
@@ -141,7 +139,7 @@ mod pixel_buffer_tests {
 
     #[test]
     fn bounded_full_blocks_recolor_remove_and_rebuild_after_resize() {
-        let block = |x, y, color| DirectCell { x, y, ch: '█', color, background: None, attrs: 0 };
+        let block = |x, y, color| DirectCell::styled(x, y, '█', color, 0);
         for tile_copy in [false, true] {
             let mut atlas = DirectGlyphAtlas::new(4, 4, 9.0);
             atlas.tile_copy = tile_copy;
@@ -219,7 +217,7 @@ mod pixel_buffer_tests {
                 let mut frozen = None;
                 let mut frozen_bytes = Vec::new();
                 let mut previous = Vec::new();
-                let cell = |x,y,ch,color,background| DirectCell { x,y,ch,color,background,attrs:0 };
+                let cell = |x,y,ch,color,background| DirectCell::new(x, y, ch, color, background, 0);
                 for (cells,w,h) in [
                     (vec![cell(0,0,'A',(240,80,170),None),cell(2,1,'█',(20,120,250),None)],17,21),
                     (vec![cell(0,0,'B',(90,240,50),None),cell(2,1,'C',(170,15,230),None)],17,21),
@@ -264,14 +262,7 @@ mod pixel_buffer_tests {
     }
 
     fn retained_cell(x: usize, y: usize, ch: char, attrs: u64) -> DirectCell {
-        DirectCell {
-            x,
-            y,
-            ch,
-            attrs,
-            color: (190, 80, 230),
-            background: Some((12, 40, 70)),
-        }
+        DirectCell::new(x, y, ch, (190, 80, 230), Some((12, 40, 70)), attrs)
     }
 
     #[test]
@@ -290,11 +281,11 @@ mod pixel_buffer_tests {
                         [0, 1, 2, 4, 64, 32][(i + frame) % 6],
                     );
                     cell.color = ((frame * 21) as u8, (i * 14) as u8, (255 - frame * 19) as u8);
-                    cell.background = if (i + frame) % 5 == 0 {
+                    cell.set_background(if (i + frame) % 5 == 0 {
                         Some((0, 31, 92))
                     } else {
                         None
-                    };
+                    });
                     cell
                 })
                 .collect();
@@ -333,23 +324,23 @@ mod pixel_buffer_tests {
             for frame in 0..10 {
                 match frame {
                     1 => {
-                        cells[0].attrs = 32;
-                        cells[0].background = Some((80, 10, 30));
+                        cells[0].set_attrs(32);
+                        cells[0].set_background(Some((80, 10, 30)));
                     }
-                    2 => cells[0].background = Some((20, 90, 50)),
+                    2 => cells[0].set_background(Some((20, 90, 50))),
                     3 => {
                         cells[0].ch = ' ';
-                        cells[0].attrs = 0;
-                        cells[0].background = Some((40, 60, 100));
+                        cells[0].set_attrs(0);
+                        cells[0].set_background(Some((40, 60, 100)));
                     }
-                    4 => cells[0].background = Some((110, 70, 10)),
-                    5 => cells[0].background = None,
+                    4 => cells[0].set_background(Some((110, 70, 10))),
+                    5 => cells[0].set_background(None),
                     6 => cells[0].ch = 'A',
                     7 => cells.clear(),
                     8 => cells.push(retained_cell(2, 2, 'A', 0)),
                     9 => {
-                        cells[0].attrs = 32;
-                        cells[0].background = Some((30, 100, 80));
+                        cells[0].set_attrs(32);
+                        cells[0].set_background(Some((30, 100, 80)));
                     }
                     _ => {}
                 }
@@ -366,7 +357,7 @@ mod pixel_buffer_tests {
                     assert_damage_covers_changes(&previous, &actual, width as usize);
                 }
                 if matches!(frame, 1..=5 | 7 | 9) {
-                    let solid = cells.first().and_then(|cell| cell.background)
+                    let solid = cells.first().and_then(|cell| cell.background())
                         .map_or([0, 0, 0, 255], |(r, g, b)| [b, g, r, 255]);
                     for (index, pixel) in actual.pixels.chunks_exact(4).enumerate() {
                         let (x, y) = (index % width as usize, index / width as usize);
@@ -425,11 +416,11 @@ mod pixel_buffer_tests {
         for frame in 0..16 {
             match frame {
                 1 => cells[0].color = (20, 220, 60),
-                2 => cells[0].background = None,
-                3 => cells[0].attrs = 1 | 2 | 4 | 64,
-                4 => cells[0].attrs = 32,
+                2 => cells[0].set_background(None),
+                3 => cells[0].set_attrs(1 | 2 | 4 | 64),
+                4 => cells[0].set_attrs(32),
                 5 => cells[0].color = (230, 30, 80),
-                6 => cells[0].attrs = 2,
+                6 => cells[0].set_attrs(2),
                 7 => {
                     cells.remove(1);
                 }
@@ -438,16 +429,16 @@ mod pixel_buffer_tests {
                     cells[0].y = 2;
                 }
                 9 => {
-                    cells[1].attrs = 0;
+                    cells[1].set_attrs(0);
                 }
                 10 => {
                     cells[1].color = (10, 250, 90);
                 }
                 11 => {
-                    cells[1].attrs = 4;
+                    cells[1].set_attrs(4);
                 }
                 12 => {
-                    cells[1].attrs = 64;
+                    cells[1].set_attrs(64);
                 }
                 13 => cells.reverse(),
                 14 => cells.clear(),
@@ -497,11 +488,11 @@ mod pixel_buffer_tests {
                         [0, 1, 2, 4, 64, 32, 1 | 2 | 4 | 64][(i + frame) % 7],
                     );
                     cell.color = ((frame * 9) as u8, (i * 27) as u8, (255 - frame * 8) as u8);
-                    cell.background = if (i + frame) % 3 == 0 {
+                    cell.set_background(if (i + frame) % 3 == 0 {
                         Some((42, 12, 98))
                     } else {
                         None
-                    };
+                    });
                     cell
                 })
                 .collect();
@@ -543,7 +534,7 @@ mod pixel_buffer_tests {
         let mut reference = DirectGlyphAtlas::new(4, 7, 6.0);
         let a = retained_cell(0, 0, 'A', 2 | 4);
         let mut b = retained_cell(0, 0, '█', 64);
-        b.background = None;
+        b.set_background(None);
         let cases = [
             (vec![a.clone()], 3, 2, 17, 19, false),
             (vec![a.clone()], 4, 3, 17, 19, false),
@@ -599,11 +590,11 @@ mod pixel_buffer_tests {
         let saved = first.pixels.clone();
         for frame in 0..4 {
             cells[0].color = (frame * 50, 20, 30);
-            cells[1].background = if frame % 2 == 0 {
+            cells[1].set_background(if frame % 2 == 0 {
                 None
             } else {
                 Some((100, 30, 20))
-            };
+            });
             let result = retained
                 .rasterize_retained_pixels(&cells, 5, 4, 3, 2, false)
                 .unwrap();
@@ -740,22 +731,8 @@ mod pixel_buffer_tests {
     fn cells_outside_the_grid_are_ignored_without_overflow_or_pixels() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
         let cells = [
-            DirectCell {
-                x: usize::MAX,
-                y: 0,
-                ch: 'A',
-                color: (200, 100, 50),
-                background: None,
-                attrs: 0,
-            },
-            DirectCell {
-                x: 0,
-                y: usize::MAX,
-                ch: 'B',
-                color: (50, 100, 200),
-                background: None,
-                attrs: 0,
-            },
+            DirectCell::styled(usize::MAX, 0, 'A', (200, 100, 50), 0),
+            DirectCell::styled(0, usize::MAX, 'B', (50, 100, 200), 0),
         ];
         for transparent in [true, false] {
             let pixels = atlas
@@ -773,30 +750,9 @@ mod pixel_buffer_tests {
     fn styled_overlapping_cells_match_cairo_surface_bytes_in_both_modes() {
         let mut atlas = DirectGlyphAtlas::new(9, 13, 12.0);
         let cells = [
-            DirectCell {
-                x: 0,
-                y: 0,
-                ch: 'W',
-                color: (255, 255, 255),
-                background: Some((11, 22, 33)),
-                attrs: 1 | 2 | 4,
-            },
-            DirectCell {
-                x: 1,
-                y: 0,
-                ch: 'A',
-                color: (200, 50, 80),
-                background: Some((60, 90, 120)),
-                attrs: 16 | 64,
-            },
-            DirectCell {
-                x: 1,
-                y: 1,
-                ch: ' ',
-                color: (0, 0, 0),
-                background: Some((8, 16, 32)),
-                attrs: 0,
-            },
+            DirectCell::new(0, 0, 'W', (255, 255, 255), Some((11, 22, 33)), 1 | 2 | 4),
+            DirectCell::new(1, 0, 'A', (200, 50, 80), Some((60, 90, 120)), 16 | 64),
+            DirectCell::new(1, 1, ' ', (0, 0, 0), Some((8, 16, 32)), 0),
         ];
         for transparent in [true, false] {
             let mut surface = atlas.rasterize(&cells, 3, 2, 17, 23, transparent).unwrap();
@@ -815,14 +771,7 @@ mod pixel_buffer_tests {
     #[test]
     fn colored_space_paints_only_its_own_cell_even_on_a_nondivisible_surface() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
-        let cells = [DirectCell {
-            x: 0,
-            y: 0,
-            ch: ' ',
-            color: (255, 255, 255),
-            background: Some((18, 52, 86)),
-            attrs: 0,
-        }];
+        let cells = [DirectCell::new(0, 0, ' ', (255, 255, 255), Some((18, 52, 86)), 0)];
         for transparent in [true, false] {
             let pixels = atlas
                 .rasterize_pixels(&cells, 3, 1, 10, 7, transparent)
@@ -846,14 +795,7 @@ mod pixel_buffer_tests {
     fn unbacked_styled_spaces_render_visible_lines_in_both_alpha_modes() {
         let mut atlas = DirectGlyphAtlas::new(12, 16, 14.0);
         for attrs in [4, 64] {
-            let cells = [DirectCell {
-                x: 0,
-                y: 0,
-                ch: ' ',
-                color: (220, 90, 30),
-                background: None,
-                attrs,
-            }];
+            let cells = [DirectCell::new(0, 0, ' ', (220, 90, 30), None, attrs)];
             for transparent in [true, false] {
                 let pixels = atlas
                     .rasterize_pixels(&cells, 1, 1, 12, 16, transparent)
@@ -872,30 +814,9 @@ mod pixel_buffer_tests {
     fn glyph_tiles_stop_at_exact_grid_boundaries_with_colored_neighbors() {
         let mut atlas = DirectGlyphAtlas::new(4, 4, 6.0);
         let cells = [
-            DirectCell {
-                x: 1,
-                y: 0,
-                ch: ' ',
-                color: (0, 0, 0),
-                background: Some((17, 43, 89)),
-                attrs: 0,
-            },
-            DirectCell {
-                x: 0,
-                y: 1,
-                ch: ' ',
-                color: (0, 0, 0),
-                background: Some((91, 37, 13)),
-                attrs: 0,
-            },
-            DirectCell {
-                x: 0,
-                y: 0,
-                ch: 'A',
-                color: (255, 255, 255),
-                background: None,
-                attrs: 4,
-            },
+            DirectCell::new(1, 0, ' ', (0, 0, 0), Some((17, 43, 89)), 0),
+            DirectCell::new(0, 1, ' ', (0, 0, 0), Some((91, 37, 13)), 0),
+            DirectCell::styled(0, 0, 'A', (255, 255, 255), 4),
         ];
         // 10 / 3 places the first cell at [0,3) in both axes, but its
         // rounded-up glyph tile is 4x4. These are independent pixel oracles,
@@ -938,14 +859,7 @@ mod pixel_buffer_tests {
     #[test]
     fn hidden_glyph_paints_background_without_foreground() {
         let mut atlas = DirectGlyphAtlas::new(8, 12, 10.0);
-        let cells = [DirectCell {
-            x: 0,
-            y: 0,
-            ch: '█',
-            color: (255, 255, 255),
-            background: Some((10, 20, 30)),
-            attrs: 32,
-        }];
+        let cells = [DirectCell::new(0, 0, '█', (255, 255, 255), Some((10, 20, 30)), 32)];
         let pixels = atlas.rasterize_pixels(&cells, 1, 1, 8, 12, true).unwrap();
         assert!(pixels.chunks_exact(4).all(|px| px == [30, 20, 10, 255]));
     }
@@ -982,14 +896,13 @@ mod pixel_buffer_tests {
                     if (x + y) % 4 != 0 {
                         return None;
                     }
-                    Some(DirectCell {
+                    Some(DirectCell::styled(
                         x,
                         y,
-                        ch: ['A', 'B', 'C', 'D'][(x + y) % 4],
-                        color: ((x % 16) as u8 * 16, (y % 16) as u8 * 16, 100),
-                        background: None,
-                        attrs: 0,
-                    })
+                        ['A', 'B', 'C', 'D'][(x + y) % 4],
+                        ((x % 16) as u8 * 16, (y % 16) as u8 * 16, 100),
+                        0,
+                    ))
                 })
             })
             .collect();
@@ -1017,22 +930,8 @@ mod pixel_buffer_tests {
     #[test]
     fn owned_pixels_match_cairo_surface_for_transparent_and_opaque_overlaps() {
         let cells = [
-            DirectCell {
-                x: 0,
-                y: 0,
-                ch: '█',
-                color: (200, 100, 50),
-                background: None,
-                attrs: 0,
-            },
-            DirectCell {
-                x: 1,
-                y: 0,
-                ch: 'A',
-                color: (50, 100, 200),
-                background: None,
-                attrs: 0,
-            },
+            DirectCell::styled(0, 0, '█', (200, 100, 50), 0),
+            DirectCell::styled(1, 0, 'A', (50, 100, 200), 0),
         ];
         for transparent in [true, false] {
             let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
@@ -1048,14 +947,7 @@ mod pixel_buffer_tests {
     #[test]
     fn owned_pixels_match_cairo_after_grid_and_surface_resize() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
-        let cells = [DirectCell {
-            x: 2,
-            y: 1,
-            ch: '█',
-            color: (200, 100, 50),
-            background: None,
-            attrs: 0,
-        }];
+        let cells = [DirectCell::styled(2, 1, '█', (200, 100, 50), 0)];
         for (cols, rows, width, height) in [(3, 2, 9, 9), (5, 3, 13, 11), (3, 2, 9, 9)] {
             let mut reference = atlas
                 .rasterize(&cells, cols, rows, width, height, true)
@@ -1155,10 +1047,12 @@ impl DirectGlyphAtlas {
 
         let mut next = vec![None; count.unwrap()];
         for cell in cells {
-            if cell.x >= cols || cell.y >= rows {
+            let cx = cell.x_usize();
+            let cy = cell.y_usize();
+            if cx >= cols || cy >= rows {
                 continue;
             }
-            let slot = &mut next[cell.y * cols + cell.x];
+            let slot = &mut next[cy * cols + cx];
             if slot.is_some() {
                 // Duplicate positions can blend in input order. Never reuse a
                 // per-position cache for those frames, including the next one.
@@ -1169,7 +1063,7 @@ impl DirectGlyphAtlas {
                     full_redraw: true,
                 });
             }
-            *slot = Some(cell.clone());
+            *slot = Some(*cell);
         }
         let old = self.retained.take();
         let Some(mut retained) =
@@ -1207,7 +1101,7 @@ impl DirectGlyphAtlas {
                 // An explicit background is painted over the whole interval
                 // before glyphs, so it already replaces every previous pixel.
                 // Removed cells and glyphs without a background still need black.
-                if after.as_ref().is_none_or(|cell| cell.background.is_none()) {
+                if after.as_ref().is_none_or(|cell| cell.background().is_none()) {
                     for py in y0..y1 {
                         let row = &mut retained.pixels[py as usize * stride + x0 as usize * 4
                             ..py as usize * stride + x1 as usize * 4];
@@ -1259,14 +1153,15 @@ impl DirectGlyphAtlas {
         match (before, after) {
             (None, None) => true,
             (Some(a), Some(b)) => {
+                let attrs = a.attrs();
                 a.x == b.x
                     && a.y == b.y
                     && a.ch == b.ch
-                    && a.attrs == b.attrs
-                    && a.background == b.background
+                    && attrs == b.attrs()
+                    && a.background() == b.background()
                     && (a.color == b.color
-                        || a.attrs & 32 != 0
-                        || (a.ch == ' ' && a.attrs & (4 | 64) == 0))
+                        || attrs & 32 != 0
+                        || (a.ch == ' ' && attrs & (4 | 64) == 0))
             }
             _ => false,
         }
@@ -1282,7 +1177,9 @@ impl DirectGlyphAtlas {
         x1: i32,
         y1: i32,
     ) -> Result<()> {
-        if let Some((r, g, b)) = cell.background {
+        let bg = cell.background();
+        let attrs = cell.attrs();
+        if let Some((r, g, b)) = bg {
             for y in y0..y1 {
                 for x in x0..x1 {
                     let start = y as usize * stride + x as usize * 4;
@@ -1290,18 +1187,18 @@ impl DirectGlyphAtlas {
                 }
             }
         }
-        if (cell.ch == ' ' && cell.attrs & (4 | 64) == 0) || cell.attrs & 32 != 0 {
+        if (cell.ch == ' ' && attrs & (4 | 64) == 0) || attrs & 32 != 0 {
             return Ok(());
         }
         let (cell_w, cell_h) = (self.cell_w, self.cell_h);
-        let opaque_copy = self.tile_copy && cell.background.is_none();
+        let opaque_copy = self.tile_copy && bg.is_none();
         if opaque_copy {
             // RGB is the same premultiplied source-over result on opaque black.
             // A separate cache mode supplies alpha 255, preserving source alpha
             // in the reference and colored-background paths. Both modes share
             // the same bounded tile table and FIFO eviction policy.
             let tile =
-                self.colored_tile_styled_mode(cell.ch, cell.color, false, cell.attrs, true)?;
+                self.colored_tile_styled_mode(cell.ch, cell.color, false, attrs, true)?;
             let copy_width = cell_w.min(x1 - x0) as usize * 4;
             for sy in 0..cell_h.min(y1 - y0) as usize {
                 let tile_row = &tile[sy * cell_w as usize * 4..][..copy_width];
@@ -1311,13 +1208,13 @@ impl DirectGlyphAtlas {
             }
             return Ok(());
         }
-        let tile = self.colored_tile_styled(cell.ch, cell.color, false, cell.attrs)?;
+        let tile = self.colored_tile_styled(cell.ch, cell.color, false, attrs)?;
         let copy_width = cell_w.min(x1 - x0) as usize * 4;
         let copy_height = cell_h.min(y1 - y0) as usize;
         // Only this retained, previously cleared opaque interval may force
         // alpha255. Other backgrounds, transparency, and TILECOPY keep their
         // existing paths. The safe glue checks spans before the leaf ASM call.
-        if cell.background.is_none() && crate::opaque_bgra::try_copy_opaque(
+        if bg.is_none() && crate::opaque_bgra::try_copy_opaque(
             &mut data[y0 as usize * stride + x0 as usize * 4..], tile,
             copy_width / 4, copy_height, stride, cell_w as usize * 4,
         ) {
@@ -1327,7 +1224,7 @@ impl DirectGlyphAtlas {
             let tile_row = &tile[sy * cell_w as usize * 4..][..copy_width];
             let pixel_row =
                 &mut data[(y0 as usize + sy) * stride + x0 as usize * 4..][..copy_width];
-            if cell.background.is_none() {
+            if bg.is_none() {
                 // Retained cells are unique and this interval was cleared to
                 // opaque black. Source-over leaves premultiplied RGB unchanged
                 // and alpha exactly 255, including fully transparent mask pixels.
@@ -1425,17 +1322,19 @@ impl DirectGlyphAtlas {
             }
         }
         for cell in cells {
+            let cx = cell.x_usize();
+            let cy = cell.y_usize();
             let (Some(&x0), Some(&y0)) =
-                (self.x_positions.get(cell.x), self.y_positions.get(cell.y))
+                (self.x_positions.get(cx), self.y_positions.get(cy))
             else {
                 continue;
             };
             if x0 >= width || y0 >= height {
                 continue;
             }
-            let x1 = self.x_positions.get(cell.x + 1).copied().unwrap_or(width);
-            let y1 = self.y_positions.get(cell.y + 1).copied().unwrap_or(height);
-            if let Some((r, g, b)) = cell.background {
+            let x1 = self.x_positions.get(cx + 1).copied().unwrap_or(width);
+            let y1 = self.y_positions.get(cy + 1).copied().unwrap_or(height);
+            if let Some((r, g, b)) = cell.background() {
                 // Fill only the actual grid interval, not the rounded-up glyph tile.
                 for y in y0.max(0)..y1.min(height) {
                     for x in x0.max(0)..x1.min(width) {
@@ -1444,10 +1343,11 @@ impl DirectGlyphAtlas {
                     }
                 }
             }
-            if (cell.ch == ' ' && cell.attrs & (4 | 64) == 0) || cell.attrs & 32 != 0 {
+            let attrs = cell.attrs();
+            if (cell.ch == ' ' && attrs & (4 | 64) == 0) || attrs & 32 != 0 {
                 continue;
             }
-            let tile = self.colored_tile_styled(cell.ch, cell.color, transparent, cell.attrs)?;
+            let tile = self.colored_tile_styled(cell.ch, cell.color, transparent, attrs)?;
             let copy_width = cell_w.min(x1 - x0).min(width - x0) as usize * 4;
             for sy in 0..cell_h.min(y1 - y0).min(height - y0) as usize {
                 let tile_row = &tile[sy * cell_w as usize * 4..][..copy_width];

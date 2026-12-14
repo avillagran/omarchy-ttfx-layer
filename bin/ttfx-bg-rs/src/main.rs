@@ -32,6 +32,7 @@ mod scenes3d;
 mod standalone_config;
 mod frame_wakeup;
 mod gpu_grid;
+mod gpu_scene;
 mod horizon_gpu;
 mod render_profile;
 mod glyph_slot_cache;
@@ -59,8 +60,8 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 #[cfg(feature = "vte")]
@@ -1286,6 +1287,11 @@ fn log_dbg(msg: &str) {
 
 const LAYER_STOP_KEY: &str = "ttfx-layer-stop";
 
+struct LayerStopHandle {
+    stop: Arc<AtomicBool>,
+    wakeup: Arc<frame_wakeup::FrameWakeup>,
+}
+
 fn rebuild_layers(
     windows: &Rc<RefCell<Vec<gtk4::ApplicationWindow>>>,
     self_bin: &str,
@@ -1303,8 +1309,11 @@ fn rebuild_layers(
     for w in windows.borrow_mut().drain(..) {
         // Windows that were never shown (the Wayland GPU layer's handle) get no
         // close-request, so stop their renderer explicitly.
-        if let Some(stop) = unsafe { w.data::<Arc<std::sync::atomic::AtomicBool>>(LAYER_STOP_KEY) } {
-            unsafe { stop.as_ref() }.store(true, Ordering::Release);
+        if let Some(handle) = unsafe { w.data::<LayerStopHandle>(LAYER_STOP_KEY) } {
+            let handle = unsafe { handle.as_ref() };
+            handle.stop.store(true, Ordering::Release);
+            handle.wakeup.wake_raw();
+            occlusion::notify_stop();
         }
         w.close();
     }
@@ -1659,6 +1668,7 @@ fn spawn_direct_layer_for_monitor(
                 // returns, neither the native nor ASM producer can publish.
                 let _guard = shutdown_snapshot.lock().unwrap_or_else(|error| error.into_inner());
                 shutdown_stop.store(true, Ordering::Release);
+                occlusion::notify_stop();
                 if let Some(wakeup) = shutdown_wakeup.borrow_mut().take() { wakeup.disable(); }
             }
             if let Some(source) = source.borrow_mut().take() { source.remove(); }
@@ -1925,6 +1935,7 @@ fn spawn_direct_layer_for_monitor(
             ) {
                 log_dbg(&format!("direct renderer error: {error:?}"));
                 failure_stop.store(true, Ordering::Relaxed);
+                occlusion::notify_stop();
             }
             frame_cadence::set_current(None);
             frame_wakeup::set_current(None);
@@ -1993,7 +2004,9 @@ fn spawn_gpu_wayland_layer_for_monitor(
         cell_px,
         opaque: !cfg.transparent_background,
         show_fps: cfg.show_fps,
-        horizon: None,
+        gpu_scene: None,
+        fingerprint: None,
+        plane_channel: None,
     };
     {
         let snapshot = snapshot.clone();
@@ -2007,6 +2020,7 @@ fn spawn_gpu_wayland_layer_for_monitor(
                     log_dbg(&format!("wayland layer error: {error:#}"));
                 }
                 stop.store(true, Ordering::Release);
+                occlusion::notify_stop();
             })
             .expect("spawn wayland layer");
     }
@@ -2014,6 +2028,9 @@ fn spawn_gpu_wayland_layer_for_monitor(
     let cfg = cfg.clone();
     let render_effect = effect.to_string();
     let render_stop = stop.clone();
+    let handle_wakeup = wakeup.clone();
+    let close_wakeup = wakeup.clone();
+    let destroy_wakeup = wakeup.clone();
     occlusion::start();
     let render_monitor = monitor.connector().map(|c| c.to_string());
     thread::Builder::new()
@@ -2028,17 +2045,24 @@ fn spawn_gpu_wayland_layer_for_monitor(
             ) {
                 log_dbg(&format!("gpu renderer error: {error:?}"));
                 failure_stop.store(true, Ordering::Relaxed);
+                occlusion::notify_stop();
             }
             frame_wakeup::set_current(None);
         })
         .expect("spawn gpu renderer");
-    unsafe { window.set_data(LAYER_STOP_KEY, stop.clone()) };
+    unsafe { window.set_data(LAYER_STOP_KEY, LayerStopHandle { stop: stop.clone(), wakeup: handle_wakeup }) };
     let close_stop = stop.clone();
     window.connect_close_request(move |_| {
         close_stop.store(true, Ordering::Release);
+        close_wakeup.wake_raw();
+        occlusion::notify_stop();
         gtk4::glib::Propagation::Proceed
     });
-    window.connect_destroy(move |_| stop.store(true, Ordering::Release));
+    window.connect_destroy(move |_| {
+        stop.store(true, Ordering::Release);
+        destroy_wakeup.wake_raw();
+        occlusion::notify_stop();
+    });
     log_dbg(&format!("gpu wayland renderer spawned: {effect} {cols}x{rows} max_fps={:?}", max_fps()));
     window
 }
@@ -2054,39 +2078,85 @@ const NBANDS: usize = 24;
 const SAMPLE_RATE: f32 = 24000.0;
 const CHUNK: usize = 1024; // samples per analysis frame (~43ms)
 
+struct AudioGuard {
+    stopped: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl Drop for AudioGuard {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        kill_active_child(&self.active_pid);
+        occlusion::notify_stop();
+    }
+}
+
+fn kill_active_child(active_pid: &Mutex<Option<u32>>) {
+    if let Ok(guard) = active_pid.lock() {
+        if let Some(pid) = *guard {
+            // SAFETY: PID is kept locked until before `child.wait()`, so the
+            // kernel cannot recycle it while stored in `active_pid`.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+}
+
 #[derive(Clone)]
 struct AudioState {
     bands: Arc<Vec<AtomicU32>>, // per-band energy 0..1 (f32 bits)
     volume: Arc<AtomicU32>,     // overall volume 0..1
     beat: Arc<AtomicU32>,       // 1 shortly after a beat
     bpm: Arc<AtomicU32>,        // smoothed tempo estimate; zero until known
+    _guard: Option<Arc<AudioGuard>>,
 }
 
 impl AudioState {
     fn start(enabled: bool) -> Self {
-        let st = AudioState {
-            bands: Arc::new(
-                (0..NBANDS)
-                    .map(|_| AtomicU32::new(0f32.to_bits()))
-                    .collect(),
-            ),
-            volume: Arc::new(AtomicU32::new(0f32.to_bits())),
-            beat: Arc::new(AtomicU32::new(0)),
-            bpm: Arc::new(AtomicU32::new(0)),
-        };
+        let bands: Arc<Vec<AtomicU32>> = Arc::new(
+            (0..NBANDS)
+                .map(|_| AtomicU32::new(0f32.to_bits()))
+                .collect(),
+        );
+        let volume = Arc::new(AtomicU32::new(0f32.to_bits()));
+        let beat = Arc::new(AtomicU32::new(0));
+        let bpm = Arc::new(AtomicU32::new(0));
         if enabled {
-            let s = st.clone();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let active_pid = Arc::new(Mutex::new(None));
+            let guard = Arc::new(AudioGuard {
+                stopped: stopped.clone(),
+                active_pid: active_pid.clone(),
+            });
+            let worker_state = AudioState {
+                bands: bands.clone(),
+                volume: volume.clone(),
+                beat: beat.clone(),
+                bpm: bpm.clone(),
+                _guard: None,
+            };
+            let monitor = occlusion::current_monitor();
             thread::Builder::new()
                 .name("ttfx-audio".into())
-                .spawn(move || audio_capture_loop(s))
+                .spawn(move || audio_capture_loop(worker_state, stopped, active_pid, monitor))
                 .expect("spawn audio analyzer");
+            AudioState { bands, volume, beat, bpm, _guard: Some(guard) }
+        } else {
+            AudioState { bands, volume, beat, bpm, _guard: None }
         }
-        st
     }
+    #[cfg(test)]
     fn capture_orphaned(&self) -> bool {
         // The capture loop owns one clone; the renderer owns the other. Stop
         // the loop after a direct layer is closed and its renderer exits.
         Arc::strong_count(&self.bands) == 1
+    }
+    fn reset_silence(&self) {
+        let zero = 0f32.to_bits();
+        for b in self.bands.iter() {
+            b.store(zero, Ordering::Relaxed);
+        }
+        self.volume.store(zero, Ordering::Relaxed);
+        self.beat.store(0, Ordering::Relaxed);
     }
     fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
@@ -2111,20 +2181,289 @@ impl AudioState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaybackState {
+    Active,
+    Idle,
+    Unknown,
+}
+
+fn parse_sink_inputs_running(detail: &str) -> PlaybackState {
+    for block in detail.split("Sink Input #").skip(1) {
+        let corked_yes = block.lines().any(|l| l.trim().eq_ignore_ascii_case("Corked: yes"));
+        if !corked_yes {
+            return PlaybackState::Active;
+        }
+    }
+    PlaybackState::Idle
+}
+
+fn query_sink_inputs() -> PlaybackState {
+    let Ok(out) = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "short", "sink-inputs"])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return PlaybackState::Unknown;
+    };
+    if !out.status.success() {
+        return PlaybackState::Unknown;
+    }
+    let short = String::from_utf8_lossy(&out.stdout);
+    if short.lines().all(|l| l.trim().is_empty()) {
+        return PlaybackState::Idle;
+    }
+    let Ok(detail) = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sink-inputs"])
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return PlaybackState::Active;
+    };
+    if !detail.status.success() {
+        return PlaybackState::Active;
+    }
+    parse_sink_inputs_running(&String::from_utf8_lossy(&detail.stdout))
+}
+
+fn register_child(
+    child: &mut std::process::Child,
+    stopped: &AtomicBool,
+    active_pid: &Mutex<Option<u32>>,
+) -> bool {
+    let mut slot = active_pid.lock().unwrap_or_else(|e| e.into_inner());
+    if stopped.load(Ordering::Acquire) || occlusion::hidden() {
+        drop(slot);
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    *slot = Some(child.id());
+    true
+}
+
+fn reap_child(child: &mut std::process::Child, active_pid: &Mutex<Option<u32>>) {
+    {
+        let mut slot = active_pid.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubscribeWait {
+    /// A sink-input or server event arrived (or active stream detected on recheck).
+    Event,
+    /// Caller-supplied timeout elapsed with no matching event.
+    Timeout,
+    /// Stopped or monitor became hidden.
+    Interrupted,
+    /// `pactl subscribe` exited unexpectedly with EOF/error.
+    Eof,
+    /// `pactl subscribe` could not be spawned (caller falls back to continuous parec).
+    Unavailable,
+}
+
+fn sleep_interruptible(duration: Duration, stopped: &AtomicBool) {
+    let deadline = std::time::Instant::now() + duration;
+    while !stopped.load(Ordering::Acquire) && !occlusion::hidden() {
+        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+}
+
+/// Sleep blocked on `pactl subscribe` until a sink-input/server event arrives,
+/// `timeout` elapses, the monitor becomes hidden, or `stopped` is set.
+/// When `wake_on_any_change` is false (idle mode), only wakes once
+/// `query_sink_inputs() != Idle`; when true (detached silent uncorked stream),
+/// wakes immediately on any `sink-input` or `server` change event.
+fn wait_for_sink_input_event(
+    stopped: &AtomicBool,
+    active_pid: &Mutex<Option<u32>>,
+    timeout: Option<Duration>,
+    wake_on_any_change: bool,
+) -> SubscribeWait {
+    use std::os::fd::AsRawFd;
+    let Ok(mut child) = std::process::Command::new("pactl")
+        .env("LC_ALL", "C")
+        .arg("subscribe")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return SubscribeWait::Unavailable;
+    };
+    if !register_child(&mut child, stopped, active_pid) {
+        return SubscribeWait::Interrupted;
+    }
+    // Re-check once after subscribing so a stream that started between
+    // `query_sink_inputs()` and `pactl subscribe` cannot be missed.
+    if !wake_on_any_change && query_sink_inputs() != PlaybackState::Idle {
+        reap_child(&mut child, active_pid);
+        return SubscribeWait::Event;
+    }
+    let mut result = SubscribeWait::Eof;
+    if let Some(stdout) = child.stdout.take() {
+        let fd = stdout.as_raw_fd();
+        let deadline = timeout.map(|d| std::time::Instant::now() + d);
+        let mut pending = Vec::<u8>::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        loop {
+            if stopped.load(Ordering::Acquire) || occlusion::hidden() {
+                result = SubscribeWait::Interrupted;
+                break;
+            }
+            let poll_ms = match deadline {
+                None => -1,
+                Some(end) => match end.checked_duration_since(std::time::Instant::now()) {
+                    None => {
+                        result = SubscribeWait::Timeout;
+                        break;
+                    }
+                    Some(rem) => rem.as_millis().clamp(1, i32::MAX as u128) as i32,
+                },
+            };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                result = SubscribeWait::Eof;
+                break;
+            }
+            if rc == 0 {
+                result = SubscribeWait::Timeout;
+                break;
+            }
+            if stopped.load(Ordering::Acquire) || occlusion::hidden() {
+                result = SubscribeWait::Interrupted;
+                break;
+            }
+            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n <= 0 {
+                result = if stopped.load(Ordering::Acquire) || occlusion::hidden() {
+                    SubscribeWait::Interrupted
+                } else {
+                    SubscribeWait::Eof
+                };
+                break;
+            }
+            pending.extend_from_slice(&chunk[..n as usize]);
+            if pending.len() > 8192 {
+                pending.clear();
+            }
+            let mut woke = false;
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&pending[..pos]);
+                let relevant = line.contains("on sink-input") || line.contains("on server");
+                pending.drain(..=pos);
+                if relevant && (wake_on_any_change || query_sink_inputs() != PlaybackState::Idle) {
+                    woke = true;
+                    break;
+                }
+            }
+            if woke {
+                result = SubscribeWait::Event;
+                break;
+            }
+        }
+    }
+    reap_child(&mut child, active_pid);
+    result
+}
+
 // Capture the default sink monitor via parec and keep per-band energies.
 // Log-spaced bands 60Hz..10kHz, rolling-peak auto-normalization (quiet audio
 // still moves), fast-attack/slow-decay per band so it follows without jitter.
-fn audio_capture_loop(st: AudioState) {
+// Tears down parec whenever hidden, when no playback stream is active, or
+// after ~4 s of silence even if an uncorked silent stream stays open (re-checking
+// via pactl subscribe with a 10 s timeout) so PipeWire/ALSA can suspend the
+// audio sink and allow deep SoC C-states.
+fn audio_capture_loop(
+    st: AudioState,
+    stopped: Arc<AtomicBool>,
+    active_pid: Arc<Mutex<Option<u32>>>,
+    monitor: Option<String>,
+) {
     const _: () = assert!(NBANDS == audio_spectrum::BANDS);
     const _: () = assert!(CHUNK == audio_spectrum::SAMPLES);
     const _: () = assert!(SAMPLE_RATE == audio_spectrum::RATE);
+    // ~4 seconds of pure silence (1024 / 24000 ≈ 42.67 ms per chunk).
+    const SILENCE_CHUNKS_LIMIT: u32 = 94;
+    // ~0.5 seconds re-sample window after a 10 s timeout on a silent uncorked stream.
+    const SILENCE_PROBE_CHUNKS: u32 = 12;
+    const SILENT_STREAM_RECHECK: Duration = Duration::from_secs(10);
+    const EOF_BACKOFF_MIN: Duration = Duration::from_millis(500);
+    const EOF_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+    occlusion::set_current(monitor.clone());
+    let _vis_guard = monitor.as_ref().map(|mon| {
+        let mon = mon.clone();
+        let active = active_pid.clone();
+        occlusion::register_wakeup(Arc::new(move || {
+            if occlusion::monitor_hidden(&mon) {
+                kill_active_child(&active);
+            }
+        }))
+    });
+
+    let always_on = std::env::var("TTFX_BG_AUDIO_ALWAYS").ok().as_deref() == Some("1");
+    let mut pactl_gating = !always_on;
+    let mut silence_probe_mode = false;
+    let mut eof_backoff = EOF_BACKOFF_MIN;
     let spectrum = audio_spectrum::Spectrum::default();
+    let mut buf = vec![0u8; CHUNK * 2];
+    let mut samples = [0f32; CHUNK];
+
     loop {
-        if st.capture_orphaned() {
-            return;
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if occlusion::hidden() {
+            st.reset_silence();
+            silence_probe_mode = false;
+            occlusion::wait_while_hidden(&stopped);
+            continue;
+        }
+        if pactl_gating {
+            match query_sink_inputs() {
+                PlaybackState::Idle => {
+                    st.reset_silence();
+                    silence_probe_mode = false;
+                    match wait_for_sink_input_event(&stopped, &active_pid, None, false) {
+                        SubscribeWait::Unavailable => pactl_gating = false,
+                        SubscribeWait::Eof => {
+                            sleep_interruptible(eof_backoff, &stopped);
+                            eof_backoff = (eof_backoff * 2).min(EOF_BACKOFF_MAX);
+                        }
+                        SubscribeWait::Event
+                        | SubscribeWait::Timeout
+                        | SubscribeWait::Interrupted => {
+                            eof_backoff = EOF_BACKOFF_MIN;
+                        }
+                    }
+                    continue;
+                }
+                PlaybackState::Unknown => {
+                    pactl_gating = false;
+                    silence_probe_mode = false;
+                }
+                PlaybackState::Active => {}
+            }
         }
         let sink = std::process::Command::new("pactl")
             .args(["get-default-sink"])
+            .stderr(std::process::Stdio::null())
             .output()
             .ok()
             .and_then(|o| String::from_utf8(o.stdout).ok())
@@ -2132,15 +2471,15 @@ fn audio_capture_loop(st: AudioState) {
         let sink = match sink {
             Some(s) if !s.is_empty() => s,
             _ => {
-                thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(Duration::from_secs(2), &stopped);
                 continue;
             }
         };
-        let monitor = format!("{sink}.monitor");
+        let monitor_dev = format!("{sink}.monitor");
         let child = std::process::Command::new("parec")
             .args([
                 "--device",
-                &monitor,
+                &monitor_dev,
                 "--format=s16le",
                 "--rate",
                 &format!("{}", SAMPLE_RATE as u32),
@@ -2153,19 +2492,29 @@ fn audio_capture_loop(st: AudioState) {
         let mut child = match child {
             Ok(c) => c,
             Err(_) => {
-                thread::sleep(Duration::from_secs(2));
+                sleep_interruptible(Duration::from_secs(2), &stopped);
                 continue;
             }
         };
+        if !register_child(&mut child, &stopped, &active_pid) {
+            continue;
+        }
         let mut out = child.stdout.take().unwrap();
-        let mut buf = vec![0u8; CHUNK * 2];
-        let mut samples = [0f32; CHUNK];
         let mut peak = 1e-6f32;
         let mut prev_rms = 0f32;
         let mut beat_hold = 0u32;
         let mut last_onset: Option<std::time::Instant> = None;
+        let mut silent_chunks = 0u32;
+        let mut silence_limit = if silence_probe_mode {
+            SILENCE_PROBE_CHUNKS
+        } else {
+            SILENCE_CHUNKS_LIMIT
+        };
+        let mut paused_cleanly = false;
+        let mut detached_for_silence = false;
         loop {
-            if st.capture_orphaned() {
+            if stopped.load(Ordering::Acquire) || occlusion::hidden() {
+                paused_cleanly = true;
                 break;
             }
             match out.read_exact(&mut buf) {
@@ -2178,6 +2527,21 @@ fn audio_capture_loop(st: AudioState) {
                     let rms = analyzed.rms;
                     let mags = analyzed.magnitudes;
                     let frame_max = analyzed.maximum;
+                    if pactl_gating {
+                        if rms < 1e-5 {
+                            silent_chunks += 1;
+                            if silent_chunks >= silence_limit {
+                                paused_cleanly = true;
+                                detached_for_silence = true;
+                                break;
+                            }
+                        } else {
+                            silent_chunks = 0;
+                            silence_probe_mode = false;
+                            silence_limit = SILENCE_CHUNKS_LIMIT;
+                            eof_backoff = EOF_BACKOFF_MIN;
+                        }
+                    }
                     // rolling-peak adaptive normalization
                     peak = (peak * 0.995).max(frame_max).max(1e-6);
                     for (bi, &m) in mags.iter().enumerate() {
@@ -2220,13 +2584,59 @@ fn audio_capture_loop(st: AudioState) {
                 Err(_) => break,
             }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        if st.capture_orphaned() {
-            return;
+        reap_child(&mut child, &active_pid);
+        st.reset_silence();
+        if stopped.load(Ordering::Acquire) {
+            break;
         }
-        thread::sleep(Duration::from_secs(1));
+        if detached_for_silence && pactl_gating && !occlusion::hidden() {
+            match query_sink_inputs() {
+                PlaybackState::Idle => {
+                    silence_probe_mode = false;
+                }
+                PlaybackState::Active => {
+                    // An uncorked stream is staying silent (e.g. Chromium/Discord/Steam).
+                    // Detach parec and wait on `pactl subscribe` for up to 10 s before
+                    // briefly re-sampling (~0.5 s); wake immediately on any stream event.
+                    match wait_for_sink_input_event(
+                        &stopped,
+                        &active_pid,
+                        Some(SILENT_STREAM_RECHECK),
+                        true,
+                    ) {
+                        SubscribeWait::Event => {
+                            eof_backoff = EOF_BACKOFF_MIN;
+                            silence_probe_mode = false;
+                        }
+                        SubscribeWait::Timeout => {
+                            eof_backoff = EOF_BACKOFF_MIN;
+                            silence_probe_mode = true;
+                        }
+                        SubscribeWait::Interrupted => {
+                            eof_backoff = EOF_BACKOFF_MIN;
+                            silence_probe_mode = false;
+                        }
+                        SubscribeWait::Eof => {
+                            silence_probe_mode = true;
+                            sleep_interruptible(eof_backoff, &stopped);
+                            eof_backoff = (eof_backoff * 2).min(EOF_BACKOFF_MAX);
+                        }
+                        SubscribeWait::Unavailable => {
+                            pactl_gating = false;
+                            silence_probe_mode = false;
+                        }
+                    }
+                }
+                PlaybackState::Unknown => {
+                    pactl_gating = false;
+                    silence_probe_mode = false;
+                }
+            }
+        } else if !paused_cleanly && !occlusion::hidden() {
+            sleep_interruptible(Duration::from_secs(1), &stopped);
+        }
     }
+    occlusion::set_current(None);
 }
 
 // Bitset of nonblank direct cells. Scanning words and their set bits avoids
@@ -2418,7 +2828,7 @@ impl Screen {
                 let Some(color) = *colors.entry(sgr).or_insert_with(|| ansi_sgr_to_rgb(sgr)) else {
                     continue;
                 };
-                frame.push(DirectCell { x, y, ch, color, background: None, attrs: 0 });
+                frame.push(DirectCell::styled(x, y, ch, color, 0));
             }
         }
         let mut out = String::new();
@@ -2540,14 +2950,7 @@ impl Screen {
                 let Some(color) = color else {
                     continue;
                 };
-                cells.push(DirectCell {
-                    x,
-                    y,
-                    ch,
-                    color,
-                    background: None,
-                    attrs: 0,
-                });
+                cells.push(DirectCell::styled(x, y, ch, color, 0));
             }
             if let Ok(mut current) = slot.lock() {
                 if self.stop_flag.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire)) {
@@ -4143,18 +4546,17 @@ fn parse_direct_cells(snapshot: &str, cols: usize, rows: usize) -> Vec<DirectCel
             r#"\\"# => '\\',
             _ => raw_ch.chars().next().unwrap_or(' '),
         };
-        cells.push(DirectCell {
+        cells.push(DirectCell::styled(
             x,
             y,
             ch,
-            color: (
+            (
                 ((rgb >> 16) & 0xff) as u8,
                 ((rgb >> 8) & 0xff) as u8,
                 (rgb & 0xff) as u8,
             ),
-            background: None,
-            attrs: 0,
-        });
+            0,
+        ));
     }
     cells
 }
@@ -4180,10 +4582,10 @@ fn encode_preview_cells(frame: &[DirectCell], out: &mut String) {
     out.clear();
     out.reserve(frame.len() * 18);
     for c in frame {
-        let (ch, color) = c.background.map(|b| ('█', b)).unwrap_or((c.ch, c.color));
-        number(out, c.x);
+        let (ch, color) = c.background().map(|b| ('█', b)).unwrap_or((c.ch, c.color));
+        number(out, c.x_usize());
         out.push(',');
-        number(out, c.y);
+        number(out, c.y_usize());
         out.push(',');
         json_push_escaped_char(out, ch);
         out.push_str(",#");
@@ -4204,15 +4606,15 @@ fn encode_preview_runs(frame: &[DirectCell], out: &mut String) {
     out.reserve(frame.len() * 4);
     let mut at = 0;
     while at < frame.len() {
-        let paint = |c: &DirectCell| c.background.map(|b| ('█', b)).unwrap_or((c.ch, c.color));
+        let paint = |c: &DirectCell| c.background().map(|b| ('█', b)).unwrap_or((c.ch, c.color));
         let (first, color) = (&frame[at], paint(&frame[at]).1);
         let mut end = at + 1;
         while end < frame.len() && frame[end].y == first.y && frame[end].x == frame[end - 1].x + 1 && paint(&frame[end]).1 == color {
             end += 1;
         }
-        push_number(out, first.x);
+        push_number(out, first.x_usize());
         out.push(',');
-        push_number(out, first.y);
+        push_number(out, first.y_usize());
         out.push_str(",#");
         for byte in [color.0, color.1, color.2] {
             out.push(HEX[(byte >> 4) as usize] as char);
@@ -4306,14 +4708,14 @@ mod ambient_preview_tests {
         let mut seed = 7u32;
         let mut next = move || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); seed >> 8 };
         let chars = ['a', '"', '\\', '\u{1}', '█', '▬', '╱', ' ', '9', ','];
-        let frame: Vec<DirectCell> = (0..5000).map(|i| DirectCell {
-            x: (next() % 1000) as usize, y: (next() % 300) as usize, ch: chars[i % chars.len()],
-            color: ((next() & 255) as u8, (next() & 255) as u8, (next() & 255) as u8),
-            background: if i % 7 == 0 { Some(((next() & 255) as u8, 3, 250)) } else { None }, attrs: 1,
-        }).collect();
+        let frame: Vec<DirectCell> = (0..5000).map(|i| DirectCell::new(
+            (next() % 1000) as usize, (next() % 300) as usize, chars[i % chars.len()],
+            ((next() & 255) as u8, (next() & 255) as u8, (next() & 255) as u8),
+            if i % 7 == 0 { Some(((next() & 255) as u8, 3, 250)) } else { None }, 1,
+        )).collect();
         let mut expected = String::new();
         for c in &frame {
-            let (ch, color) = c.background.map(|b| ('█', b)).unwrap_or((c.ch, c.color));
+            let (ch, color) = c.background().map(|b| ('█', b)).unwrap_or((c.ch, c.color));
             let _ = write!(expected, "{},{},", c.x, c.y);
             super::json_push_escaped_char(&mut expected, ch);
             let _ = write!(expected, ",#{:02x}{:02x}{:02x};", color.0, color.1, color.2);
@@ -4329,7 +4731,7 @@ mod ambient_preview_tests {
         let mut cells = vec![];
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            let mut field = |rest: &mut &str| {
+            let field = |rest: &mut &str| {
                 let (head, tail) = rest.split_once(',').unwrap();
                 *rest = tail;
                 head.to_string()
@@ -4365,10 +4767,10 @@ mod ambient_preview_tests {
             // Mostly consecutive cells with repeated colours, with jumps and duplicates.
             match next() % 10 { 0 => { y += 1; x = (next() % 40) as usize; } 1 => x += 3, 2 => {} _ => x += 1 }
             let shade = (next() % 3) as u8;
-            frame.push(DirectCell {
-                x, y, ch: chars[(next() as usize + i) % chars.len()], color: (shade, 40, 200),
-                background: if next() % 13 == 0 { Some((shade, 1, 2)) } else { None }, attrs: 0,
-            });
+            frame.push(DirectCell::new(
+                x, y, chars[(next() as usize + i) % chars.len()], (shade, 40, 200),
+                if next() % 13 == 0 { Some((shade, 1, 2)) } else { None }, 0,
+            ));
         }
         let (mut cells, mut runs) = (String::new(), String::new());
         super::encode_preview_cells(&frame, &mut cells);
@@ -4709,6 +5111,7 @@ fn run_preview_daemon(ambient: bool) -> Result<()> {
     let stop_session = |sessions: &mut HashMap<String, Session>, fx: &str| {
         if let Some(mut sess) = sessions.remove(fx) {
             sess.stop.store(true, Ordering::Relaxed);
+            occlusion::notify_stop();
             if let Some(j) = sess.join.take() {
                 let _ = j.join();
             }
@@ -5499,6 +5902,15 @@ mod audio_lifecycle_tests {
         drop(renderer);
         assert!(capture.capture_orphaned());
     }
+
+    #[test]
+    fn sink_input_parser_distinguishes_active_and_corked_streams() {
+        assert_eq!(parse_sink_inputs_running(""), PlaybackState::Idle);
+        let corked_only = "Sink Input #42\n\tDriver: PipeWire\n\tCorked: yes\n";
+        assert_eq!(parse_sink_inputs_running(corked_only), PlaybackState::Idle);
+        let playing = "Sink Input #42\n\tCorked: yes\nSink Input #43\n\tCorked: no\n";
+        assert_eq!(parse_sink_inputs_running(playing), PlaybackState::Active);
+    }
 }
 
 #[cfg(test)]
@@ -5676,14 +6088,7 @@ mod direct_frame_tests {
     #[test]
     fn owned_texture_bytes_preserve_pixels_without_a_second_copy() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
-        let cells = [DirectCell {
-            x: 0,
-            y: 0,
-            ch: '█',
-            color: (200, 100, 50),
-            background: None,
-            attrs: 0,
-        }];
+        let cells = [DirectCell::styled(0, 0, '█', (200, 100, 50), 0)];
         let pixels = atlas.rasterize_pixels(&cells, 2, 1, 8, 7, true).unwrap();
         let original_ptr = pixels.as_ptr();
         let expected = pixels.clone();
@@ -5722,14 +6127,7 @@ mod direct_frame_tests {
     #[test]
     fn atlas_paints_rgb_cells_and_keeps_empty_background_transparent() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
-        let cells = [DirectCell {
-            x: 1,
-            y: 0,
-            ch: '█',
-            color: (200, 100, 50),
-            background: None,
-            attrs: 0,
-        }];
+        let cells = [DirectCell::styled(1, 0, '█', (200, 100, 50), 0)];
         let mut surface = atlas.rasterize(&cells, 2, 1, 8, 7, true).unwrap();
         surface.flush();
         let data = surface.data().unwrap();
@@ -5774,14 +6172,7 @@ mod direct_frame_tests {
         let cells: Vec<DirectCell> = (0..176)
             .flat_map(|y| {
                 (0..533).filter_map(move |x| {
-                    ((x + y) % 4 == 0).then_some(DirectCell {
-                        x,
-                        y,
-                        ch: 'A',
-                        color: (20, 120, 80),
-                        background: None,
-                        attrs: 0,
-                    })
+                    ((x + y) % 4 == 0).then_some(DirectCell::styled(x, y, 'A', (20, 120, 80), 0))
                 })
             })
             .collect();
@@ -5893,14 +6284,7 @@ mod direct_frame_tests {
         assert_eq!(visible.as_ptr(), spare_ptr);
         assert_eq!(
             visible,
-            vec![DirectCell {
-                x: 1,
-                y: 0,
-                ch: 'B',
-                color: (4, 5, 6),
-                background: None,
-                attrs: 0,
-            }]
+            vec![DirectCell::styled(1, 0, 'B', (4, 5, 6), 0)]
         );
         assert_eq!(slot.lock().unwrap().as_ptr(), published_ptr);
     }
@@ -6011,14 +6395,7 @@ mod direct_frame_tests {
         assert_eq!(generation.load(Ordering::Relaxed), 1);
         assert_eq!(
             *cells.lock().unwrap(),
-            vec![DirectCell {
-                x: 1,
-                y: 0,
-                ch: 'A',
-                color: (12, 34, 56),
-                background: None,
-                attrs: 0,
-            }]
+            vec![DirectCell::styled(1, 0, 'A', (12, 34, 56), 0)]
         );
         screen.clear_dirty();
         screen.put(0, 1, 'B', "\x1b[32m".into());
@@ -6026,14 +6403,7 @@ mod direct_frame_tests {
         assert_eq!(generation.load(Ordering::Relaxed), 2);
         assert_eq!(
             *cells.lock().unwrap(),
-            vec![DirectCell {
-                x: 0,
-                y: 1,
-                ch: 'B',
-                color: (0, 205, 0),
-                background: None,
-                attrs: 0,
-            }]
+            vec![DirectCell::styled(0, 1, 'B', (0, 205, 0), 0)]
         );
     }
 
@@ -6057,30 +6427,9 @@ mod direct_frame_tests {
         assert_eq!(
             *cells.lock().unwrap(),
             vec![
-                DirectCell {
-                    x: 0,
-                    y: 0,
-                    ch: 'A',
-                    color: (16, 32, 48),
-                    background: None,
-                    attrs: 0,
-                },
-                DirectCell {
-                    x: 1,
-                    y: 0,
-                    ch: 'B',
-                    color: (16, 32, 48),
-                    background: None,
-                    attrs: 0,
-                },
-                DirectCell {
-                    x: 2,
-                    y: 0,
-                    ch: 'C',
-                    color: (48, 32, 16),
-                    background: None,
-                    attrs: 0,
-                },
+                DirectCell::styled(0, 0, 'A', (16, 32, 48), 0),
+                DirectCell::styled(1, 0, 'B', (16, 32, 48), 0),
+                DirectCell::styled(2, 0, 'C', (48, 32, 16), 0),
             ]
         );
     }
@@ -6137,36 +6486,15 @@ mod direct_frame_tests {
         assert_eq!(cells.len(), 3);
         assert_eq!(
             cells[0],
-            DirectCell {
-                x: 0,
-                y: 1,
-                ch: 'A',
-                color: (255, 0, 128),
-                background: None,
-                attrs: 0,
-            }
+            DirectCell::styled(0, 1, 'A', (255, 0, 128), 0)
         );
         assert_eq!(
             cells[1],
-            DirectCell {
-                x: 12,
-                y: 3,
-                ch: '█',
-                color: (0, 255, 64),
-                background: None,
-                attrs: 0,
-            }
+            DirectCell::styled(12, 3, '█', (0, 255, 64), 0)
         );
         assert_eq!(
             cells[2],
-            DirectCell {
-                x: 2,
-                y: 4,
-                ch: '"',
-                color: (17, 34, 51),
-                background: None,
-                attrs: 0,
-            }
+            DirectCell::styled(2, 4, '"', (17, 34, 51), 0)
         );
     }
 }
@@ -6668,7 +6996,7 @@ mod native_sgr_cache_equivalence_tests {
             let screen=Screen::new_direct(3,2,Arc::new(std::sync::Mutex::new(vec![])),Arc::new(std::sync::atomic::AtomicU64::new(0)),Arc::new(std::sync::atomic::AtomicBool::new(false)));
             assert!(!screen.native_swap);assert!(!screen.native_sgr_cache);
             let grid=gpu_grid::GpuGrid::new(3,2,8.);
-            assert_eq!(grid.glyph_slot_cache_status(),profile.cached().then_some(4096));
+            assert_eq!(grid.glyph_slot_cache_status(),profile.cached().then_some(glyph_slot_cache::SlotCache::payload_bytes()));
             return;
         }
         for value in ["absent","reference","invalid","nonunicode","clipped","axis"] {

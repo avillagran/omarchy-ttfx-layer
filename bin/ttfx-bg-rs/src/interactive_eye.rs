@@ -145,14 +145,13 @@ impl Eye {
                 return;
             }
             let g = g.clamp(0., 255.) as u8;
-            cells.push(DirectCell {
+            cells.push(DirectCell::styled(
                 x,
                 y,
                 ch,
-                color: (g, g, g.saturating_sub(2)),
-                background: None,
-                attrs: 0,
-            });
+                (g, g, g.saturating_sub(2)),
+                0,
+            ));
         };
         let energy = audio.clamp(0., 1.);
         for i in 0..110u32 {
@@ -282,14 +281,13 @@ impl Eye {
                     continue;
                 };
                 let g = gray.clamp(0., 255.) as u8;
-                cells.push(DirectCell {
+                cells.push(DirectCell::styled(
                     x,
                     y,
                     ch,
-                    color: (g, g, g.saturating_sub(3)),
-                    background: None,
-                    attrs: 1,
-                });
+                    (g, g, g.saturating_sub(3)),
+                    1,
+                ));
             }
         }
         // A faint dotted sightline stays behind windows.
@@ -309,23 +307,15 @@ impl Eye {
                 if ((x as f32 - cx) / rx).abs() < 1. && ((y as f32 - cy) / ry).abs() < 1. {
                     continue;
                 }
-                cells.push(DirectCell {
-                    x,
-                    y,
-                    ch: '.',
-                    color: (35, 38, 36),
-                    background: None,
-                    attrs: 0,
-                });
+                cells.push(DirectCell::styled(x, y, '.', (35, 38, 36), 0));
             }
-            cells.push(DirectCell {
-                x: tx as usize,
-                y: ty as usize,
-                ch: '+',
-                color: (135, 145, 138),
-                background: None,
-                attrs: 0,
-            });
+            cells.push(DirectCell::styled(
+                tx as usize,
+                ty as usize,
+                '+',
+                (135, 145, 138),
+                0,
+            ));
         }
     }
 }
@@ -346,12 +336,21 @@ pub fn run(
     let mut eye = Eye::new();
     let mut cells = Vec::with_capacity(cols * rows / 2);
     let mut last = Instant::now();
+    let mut rest = crate::fps_governor::Rest::new();
     while !stop.load(Ordering::Acquire) {
+        if crate::occlusion::hidden() {
+            crate::occlusion::wait_while_hidden(&stop);
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            last = Instant::now();
+        }
         let begin = Instant::now();
         let dt = (begin - last).as_secs_f32();
         last = begin;
         crate::fps_governor::note_tick();
-        let open = eye.step(dt, pointer.sample(), &mut rng);
+        let point = pointer.sample();
+        let open = eye.step(dt, point, &mut rng);
         let audio = response.update(&sound, dt);
         if !sound_seen && audio > 0.03 {
             eprintln!("interactive eye: system audio signal received");
@@ -367,7 +366,11 @@ pub fn run(
             generation.fetch_add(1, Ordering::Release);
             wakeup.notify()?;
         }
-        let period = Duration::from_secs_f64(1. / crate::max_fps().unwrap_or(60.).clamp(1., 240.));
+        let cap = crate::max_fps().unwrap_or(60.).clamp(1., 240.);
+        let over = crate::occlusion::current_cursor_over_window(point);
+        let period = Duration::from_secs_f64(
+            1. / rest.ceiling(begin, point, audio, 0.0, crate::occlusion::current_covered(), over, cap),
+        );
         if let Some(rest) = period.checked_sub(begin.elapsed()) {
             std::thread::sleep(rest);
         }
@@ -468,7 +471,7 @@ mod tests {
         // The backdrop drifts over time; the eye itself keeps its geometry.
         let eye_cells = |v: &[DirectCell]| {
             v.iter()
-                .filter(|c| c.attrs == 1)
+                .filter(|c| c.attrs() == 1)
                 .map(|c| (c.x, c.y))
                 .collect::<Vec<_>>()
         };
@@ -483,16 +486,16 @@ mod tests {
         // The eye keeps its geometry; the backdrop is allowed to move with music.
         let eye_cells = |v: &[DirectCell]| {
             v.iter()
-                .filter(|c| c.attrs == 1)
+                .filter(|c| c.attrs() == 1)
                 .map(|c| (c.x, c.y))
                 .collect::<Vec<_>>()
         };
         assert_eq!(eye_cells(&a), eye_cells(&b));
         assert_ne!(a, b);
-        assert!(a.iter().any(|c| c.attrs == 0), "backdrop present");
+        assert!(a.iter().any(|c| c.attrs() == 0), "backdrop present");
         let backdrop = |v: &[DirectCell]| {
             v.iter()
-                .filter(|c| c.attrs == 0)
+                .filter(|c| c.attrs() == 0)
                 .map(|c| (c.x, c.y))
                 .collect::<Vec<_>>()
         };
@@ -514,13 +517,13 @@ mod tests {
             let mut closed = vec![];
             e.draw(cols, rows, 2., 1., 0., &mut open);
             e.draw(cols, rows, 2., 0., 0., &mut closed);
-            assert!(open.iter().chain(closed.iter()).all(|c| c.x < cols
-                && c.y < rows
+            assert!(open.iter().chain(closed.iter()).all(|c| c.x_usize() < cols
+                && c.y_usize() < rows
                 && c.ch.is_ascii()
                 && !matches!(c.ch, ',' | ';' | '"' | '\\' | '\n')
-                && c.background.is_none()));
+                && c.background().is_none()));
             if rows > 13 {
-                let eye = |v: &[DirectCell]| v.iter().filter(|c| c.attrs == 1).count();
+                let eye = |v: &[DirectCell]| v.iter().filter(|c| c.attrs() == 1).count();
                 assert!(eye(&closed) < eye(&open) / 3);
             }
         }

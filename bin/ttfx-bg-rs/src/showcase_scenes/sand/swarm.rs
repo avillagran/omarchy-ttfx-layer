@@ -45,6 +45,13 @@ pub(super) struct Swarm {
     loud_for: f32,
     /// The time each slot currently shows.
     text: Vec<char>,
+    last_hms: Option<(u32, u32, u32)>,
+    small_n: [usize; SLOTS],
+    big_cells: [Vec<(f32, f32)>; SLOTS],
+    small_cells: [Vec<(f32, f32)>; SLOTS],
+    trace_scratch: Vec<(f32, f32)>,
+    run_scratch: Vec<f32>,
+    waves_scratch: Vec<(f32, f32, f32, f32)>,
     beat_cool: f32,
     flash: f32,
     /// Shield: where it is, its spin and how charged it is.
@@ -66,6 +73,13 @@ impl Swarm {
             music: 0.,
             loud_for: 0.,
             text: vec![],
+            last_hms: None,
+            small_n: [0; SLOTS],
+            big_cells: std::array::from_fn(|_| Vec::new()),
+            small_cells: std::array::from_fn(|_| Vec::new()),
+            trace_scratch: Vec::new(),
+            run_scratch: Vec::new(),
+            waves_scratch: Vec::new(),
             beat_cool: 0.,
             flash: 0.,
             shield: None,
@@ -100,6 +114,20 @@ impl Swarm {
         let (x, y) = (x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
         (c.0 + x * radius * kit.aspect, c.1 + y * radius)
     }
+    fn refresh_clock_cells(&mut self, kit: &Kit) {
+        self.text = kit.clock(true).chars().collect();
+        self.last_hms = Some(kit.hms);
+        for s in 0..SLOTS {
+            let ch = self.text.get(s).copied();
+            self.small_n[s] = ch.and_then(|c| self.small.glyphs.get(&c)).map_or(0, Vec::len);
+            self.big_cells[s] = ch
+                .filter(|c| self.big.glyphs.contains_key(c))
+                .map_or_else(Vec::new, |c| self.big.cells(c, s));
+            self.small_cells[s] = ch
+                .filter(|c| self.small.glyphs.contains_key(c))
+                .map_or_else(Vec::new, |c| self.small.cells(c, s));
+        }
+    }
     fn shield_radius(&self, kit: &Kit) -> f32 {
         (3.2 - kit.charge * 1.2 + kit.sound.bass * 0.6) * kit.reach.max(0.7)
     }
@@ -109,7 +137,7 @@ impl Play for Swarm {
         let (cols, rows) = (kit.cols, kit.rows);
         self.big = face(kit, (0, (rows as f32 * 0.05) as i32, cols, (rows as f32 * 0.9) as usize), SLOTS);
         self.small = face(kit, ((cols as f32 * 0.2) as i32, (rows as f32 * 0.03) as i32, (cols as f32 * 0.6) as usize, (rows as f32 * 0.3) as usize), SLOTS);
-        self.text = kit.clock(true).chars().collect();
+        self.refresh_clock_cells(kit);
         self.bots.clear();
         // Each slot keeps enough bots for its widest glyph.
         for slot in 0..SLOTS {
@@ -151,7 +179,9 @@ impl Play for Swarm {
         let (dt, cols, rows) = (kit.dt, kit.cols, kit.rows);
         self.time = kit.time;
         let time = self.time;
-        self.text = kit.clock(true).chars().collect();
+        if self.last_hms != Some(kit.hms) {
+            self.refresh_clock_cells(kit);
+        }
         let level = kit.sound.bass.max(kit.sound.treble);
         // Music takes over after half a second of it and lets go after a
         // second and a half of silence.
@@ -191,24 +221,20 @@ impl Play for Swarm {
             self.flash = 1.;
             self.swell = 1.;
         }
-        let waves: Vec<(f32, f32, f32, f32)> = self.pulses.iter().filter(|p| p.2 == time).copied().collect();
+        self.waves_scratch.clear();
+        self.waves_scratch.extend(self.pulses.iter().filter(|p| p.2 == time).copied());
         // The music layout: the small clock keeps a share of each slot, the
         // rest trace the waveform across the screen.
-        let small_n: Vec<usize> = (0..SLOTS)
-            .map(|s| self.text.get(s).and_then(|c| self.small.glyphs.get(c)).map_or(0, Vec::len))
-            .collect();
-        let tracers = self
-            .bots
-            .iter()
-            .filter(|b| b.role == Role::Clock && b.index >= small_n[b.slot])
-            .count()
-            .max(1);
-        let big_cells: Vec<Vec<(f32, f32)>> = (0..SLOTS)
-            .map(|s| self.text.get(s).filter(|c| self.big.glyphs.contains_key(c)).map_or(vec![], |&c| self.big.cells(c, s)))
-            .collect();
-        let small_cells: Vec<Vec<(f32, f32)>> = (0..SLOTS)
-            .map(|s| self.text.get(s).filter(|c| self.small.glyphs.contains_key(c)).map_or(vec![], |&c| self.small.cells(c, s)))
-            .collect();
+        let music_active = self.music >= 0.01;
+        let tracers = if music_active {
+            self.bots
+                .iter()
+                .filter(|b| b.role == Role::Clock && b.index >= self.small_n[b.slot])
+                .count()
+                .max(1)
+        } else {
+            1
+        };
         let shield_r = self.shield_radius(kit);
         let escorts = self.bots.iter().filter(|b| b.role == Role::Escort).count().max(1);
         let chase = kit.speed > 32. * kit.reach;
@@ -216,46 +242,46 @@ impl Play for Swarm {
         let wave_y = rows as f32 * 0.64;
         let amp = rows as f32 * 0.17;
         // The trace sampled with its running length, so the tracers spread
-        // evenly along it and steep stretches don't break up.
+        // evenly along it and steep stretches don't break up. Skipped when
+        // silent (`music < 0.01`), since no bot uses the waveform then.
         let samples = (cols / 2).clamp(16, 400);
-        let mut trace = Vec::with_capacity(samples);
-        let mut run = Vec::with_capacity(samples);
         let mut total = 0.;
-        for i in 0..samples {
-            let u = i as f32 / (samples - 1) as f32;
-            let p = (u * (cols as f32 - 1.), wave_y + self.wave(kit, u) * amp);
-            if let Some(&q) = trace.last() {
-                total += kit.dist(p, q);
+        if music_active {
+            self.trace_scratch.clear();
+            self.run_scratch.clear();
+            for i in 0..samples {
+                let u = i as f32 / (samples - 1) as f32;
+                let p = (u * (cols as f32 - 1.), wave_y + self.wave(kit, u) * amp);
+                if let Some(&q) = self.trace_scratch.last() {
+                    total += kit.dist(p, q);
+                }
+                self.trace_scratch.push(p);
+                self.run_scratch.push(total);
             }
-            trace.push(p);
-            run.push(total);
         }
-        let along = |u: f32| {
-            let s = u * total;
-            let i = run.partition_point(|&l| l < s).clamp(1, samples - 1);
-            let (a, b) = (trace[i - 1], trace[i]);
-            let f = ((s - run[i - 1]) / (run[i] - run[i - 1]).max(1e-4)).clamp(0., 1.);
-            (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f)
-        };
         let mut rank = 0;
         for i in 0..self.bots.len() {
             let b = &self.bots[i];
             let target = match b.role {
                 Role::Clock => {
-                    let big = &big_cells[b.slot];
+                    let big = &self.big_cells[b.slot];
                     let home = if big.is_empty() { centre } else { big[b.index % big.len()] };
                     let home = (home.0 + b.jitter.0, home.1 + b.jitter.1);
-                    if self.music < 0.01 {
+                    if !music_active {
                         home
                     } else {
-                        let tune = if b.index < small_n[b.slot] {
-                            let sc = &small_cells[b.slot];
+                        let tune = if b.index < self.small_n[b.slot] {
+                            let sc = &self.small_cells[b.slot];
                             sc[b.index % sc.len().max(1)]
                         } else {
                             let u = (rank as f32 + 0.5) / tracers as f32;
                             rank += 1;
                             let thick = (hash(b.index as u32 * 13 + b.slot as u32) - 0.5) * 2.4 * kit.reach.max(0.8);
-                            let p = along(u);
+                            let s = u * total;
+                            let idx = self.run_scratch.partition_point(|&l| l < s).clamp(1, samples - 1);
+                            let (a, b_pt) = (self.trace_scratch[idx - 1], self.trace_scratch[idx]);
+                            let f = ((s - self.run_scratch[idx - 1]) / (self.run_scratch[idx] - self.run_scratch[idx - 1]).max(1e-4)).clamp(0., 1.);
+                            let p = (a.0 + (b_pt.0 - a.0) * f, a.1 + (b_pt.1 - a.1) * f);
                             (p.0, p.1 + thick)
                         };
                         (home.0 + (tune.0 - home.0) * self.music, home.1 + (tune.1 - home.1) * self.music)
@@ -286,7 +312,7 @@ impl Play for Swarm {
                     b.loose_until = time + hold * (0.6 + self.rng.next() * 0.8);
                 }
             }
-            for &(cx, cy, _, k) in &waves {
+            for &(cx, cy, _, k) in &self.waves_scratch {
                 let (dx, dy) = ((b.x - cx) / kit.aspect, b.y - cy);
                 let d = (dx * dx + dy * dy).sqrt().max(0.5);
                 let radius = rows as f32 * (0.2 + k * 0.4);

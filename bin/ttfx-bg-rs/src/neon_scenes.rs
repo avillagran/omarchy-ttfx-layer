@@ -158,19 +158,46 @@ impl Scene {
         self.gaze.1 += (target.1.clamp(-1., 1.) - self.gaze.1) * k;
     }
     pub(crate) fn draw(&self, cols: usize, rows: usize, aspect: f32, out: &mut Vec<DirectCell>) {
-        self.draw_into::<false>(cols, rows, aspect, out);
+        self.draw_into::<false>(cols, rows, aspect, out, None);
     }
+    #[cfg(test)]
     fn draw_with_print(&self, cols: usize, rows: usize, aspect: f32, out: &mut Vec<DirectCell>) -> u64 {
-        self.draw_into::<true>(cols, rows, aspect, out)
+        self.draw_into::<true>(cols, rows, aspect, out, None).0
     }
-    fn draw_into<const PRINT: bool>(&self, cols: usize, rows: usize, aspect: f32, out: &mut Vec<DirectCell>) -> u64 {
-        out.clear();
+    fn draw_frame(
+        &self,
+        cols: usize,
+        rows: usize,
+        aspect: f32,
+        out: &mut Vec<DirectCell>,
+        plane_ctx: Option<(&mut crate::frame_handoff::CellPlane, &mut crate::frame_handoff::GlyphTable)>,
+    ) -> (u64, bool) {
+        self.draw_into::<true>(cols, rows, aspect, out, plane_ctx)
+    }
+    fn draw_into<const PRINT: bool>(
+        &self,
+        cols: usize,
+        rows: usize,
+        aspect: f32,
+        out: &mut Vec<DirectCell>,
+        plane_ctx: Option<(&mut crate::frame_handoff::CellPlane, &mut crate::frame_handoff::GlyphTable)>,
+    ) -> (u64, bool) {
         if let Some(show) = &self.showcase {
-            show.draw(cols, rows, aspect, out);
-            return if PRINT { frame_print(out) } else { 0 };
+            return if PRINT {
+                show.draw_frame(cols, rows, aspect, out, plane_ctx)
+            } else {
+                show.draw(cols, rows, aspect, out);
+                (0, false)
+            };
         }
         if cols == 0 || rows == 0 {
-            return if PRINT { 1 } else { 0 };
+            out.clear();
+            let print = if PRINT {
+                crate::interactive_tunnel::frame_print_finish(crate::interactive_tunnel::FRAME_PRINT_SEED, 0)
+            } else {
+                0
+            };
+            return (print, false);
         }
         let mut slot = self.raster.borrow_mut();
         let mut r = match slot.take() {
@@ -201,9 +228,16 @@ impl Scene {
         self.draw_accents(&mut c);
         self.draw_focus(&mut c);
         self.cursor_light(&mut c);
-        let print = if PRINT { c.r.recycle_with_print(out) } else { c.r.recycle(out); 0 };
+        let (print, used_plane) = if let Some((plane, table)) = plane_ctx.filter(|_| c.r.is_dense_for_plane()) {
+            (c.r.recycle_to_plane_with_print(plane, table), true)
+        } else if PRINT {
+            (c.r.recycle_with_print(out), false)
+        } else {
+            c.r.recycle(out);
+            (0, false)
+        };
         *slot = Some(c.r);
-        print
+        (print, used_plane)
     }
     fn draw_accents(&self, c: &mut Canvas) {
         for a in &self.accents {
@@ -1557,8 +1591,13 @@ impl Canvas {
 }
 /// Tells a frame from the one before it. Telling them apart wrongly would hold
 /// back one frame out of 2^64, and the next one corrects it.
+#[cfg(test)]
 fn frame_print(cells: &[DirectCell]) -> u64 {
-    cells.iter().fold(cells.len() as u64 + 1, crate::interactive_tunnel::frame_print_cell)
+    let acc = cells.iter().fold(
+        crate::interactive_tunnel::FRAME_PRINT_SEED,
+        crate::interactive_tunnel::frame_print_cell,
+    );
+    crate::interactive_tunnel::frame_print_finish(acc, cells.len())
 }
 pub fn run(
     style: Style,
@@ -1574,13 +1613,23 @@ pub fn run(
     let audio = crate::AudioState::start(true);
     let mut scene = Scene::new(style);
     let mut cells = vec![];
+    let plane_channel = crate::frame_handoff::current_plane_channel();
+    let mut plane = crate::frame_handoff::CellPlane::default();
+    let mut glyph_table = crate::frame_handoff::GlyphTable::new();
     let mut shown = 0;
     let mut last = Instant::now();
     let mut seen = false;
     let mut rest = crate::fps_governor::Rest::new();
-    let link = crate::horizon_gpu::current();
+    let link = crate::gpu_scene::current();
     eprintln!("neon scene: {style:?}, audio reactive");
     while !stop.load(Ordering::Acquire) {
+        if crate::occlusion::hidden() {
+            crate::occlusion::wait_while_hidden(&stop);
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            last = Instant::now();
+        }
         let begin = Instant::now();
         let dt = (begin - last).as_secs_f32();
         last = begin;
@@ -1593,22 +1642,42 @@ pub fn run(
         let point = pointer.sample();
         scene.step(dt, point, sound);
         // A still frame costs the GPU and the battery nothing if never sent.
-        // Fingerprint during hand-over, without reading the cell list again.
-        let print = scene.draw_with_print(cols, rows, aspect, &mut cells);
-        // A disk left to the GPU moves even when no sparse cell does.
-        let horizon = crate::horizon_gpu::take_staged();
-        let print = print ^ horizon.map_or(0, |h| h.print().rotate_left(17));
+        // Dense frames pack directly into a reusable CellPlane; sparse frames
+        // stay on Vec<DirectCell>. Both fingerprint in one pass.
+        let (print, used_plane) = scene.draw_frame(
+            cols,
+            rows,
+            aspect,
+            &mut cells,
+            plane_channel.as_ref().map(|_| (&mut plane, &mut glyph_table)),
+        );
+        // A Pass-1 GPU scene moves even when no sparse cell does.
+        let gpu_scene = crate::gpu_scene::take_staged().or_else(|| {
+            crate::horizon_gpu::take_staged()
+                .map(|h| Arc::new(crate::gpu_scene::GpuSceneFrame::Horizon(h)))
+        });
+        let print = (print ^ gpu_scene.as_ref().map_or(0, |s| s.print().rotate_left(17))).max(1);
         if print != shown {
             shown = print;
             let mut slot = snapshot.lock().unwrap();
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            // The disk frame goes with these cells, under the same lock.
+            // The Pass-1 frame, plane/cells, and fingerprint go together under the same lock.
             if let Some(link) = &link {
-                link.publish(horizon);
+                link.publish(gpu_scene);
             }
-            std::mem::swap(&mut *slot, &mut cells);
+            crate::frame_handoff::publish_fingerprint(print);
+            if used_plane {
+                if let Some(ch) = &plane_channel {
+                    ch.publish_plane(&mut plane, &glyph_table);
+                }
+            } else {
+                if let Some(ch) = &plane_channel {
+                    ch.publish_sparse();
+                }
+                std::mem::swap(&mut *slot, &mut cells);
+            }
             generation.fetch_add(1, Ordering::Release);
             wakeup.notify()?;
         }
@@ -1628,7 +1697,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_frame_print_only_matches_the_same_frame() {
-        let cell = |x, ch, color| DirectCell { x, y: 3, ch, color, background: None, attrs: 1 };
+        let cell = |x, ch, color| DirectCell::styled(x, 3, ch, color, 1);
         let frame = vec![cell(1, 'a', (1, 2, 3)), cell(2, 'b', (4, 5, 6))];
         assert_eq!(frame_print(&frame), frame_print(&frame.clone()));
         assert_ne!(frame_print(&frame), frame_print(&[]));
@@ -1641,6 +1710,19 @@ mod tests {
         ] {
             assert_ne!(frame_print(&frame), frame_print(&other));
         }
+        // Regression: chars >= 256 (blocks, braille) must never collide with RGB,
+        // and background / attrs / depth must affect the fingerprint.
+        let block = vec![DirectCell::new(1, 3, '▓', (0x25, 0x93, 0x00), None, 1)];
+        let shifted = vec![DirectCell::new(1, 3, '░', (0x25 ^ 0x02, 0x93, 0x00), None, 1)];
+        assert_ne!(frame_print(&block), frame_print(&shifted));
+        let with_black_bg = vec![DirectCell::new(1, 3, '▓', (0x25, 0x93, 0x00), Some((0, 0, 0)), 1)];
+        let with_color_bg = vec![DirectCell::new(1, 3, '▓', (0x25, 0x93, 0x00), Some((1, 2, 3)), 1)];
+        let with_underline = vec![DirectCell::new(1, 3, '▓', (0x25, 0x93, 0x00), None, 1 | 4)];
+        let with_depth = vec![DirectCell::new(1, 3, '▓', (0x25, 0x93, 0x00), None, 1 | crate::horizon_gpu::depth_attrs(5.0))];
+        assert_ne!(frame_print(&block), frame_print(&with_black_bg));
+        assert_ne!(frame_print(&with_black_bg), frame_print(&with_color_bg));
+        assert_ne!(frame_print(&block), frame_print(&with_underline));
+        assert_ne!(frame_print(&block), frame_print(&with_depth));
     }
 
     // cargo test --release clock_frame_cost -- --ignored --nocapture
@@ -2145,7 +2227,7 @@ mod tests {
                 s.draw(cols, rows, 1.75, &mut b);
                 assert!(b
                     .iter()
-                    .all(|c| c.x < cols && c.y < rows && !matches!(c.ch, ',' | ';' | '\n')));
+                    .all(|c| c.x_usize() < cols && c.y_usize() < rows && !matches!(c.ch, ',' | ';' | '\n')));
                 let keys = b
                     .iter()
                     .map(|c| (c.x, c.y))
@@ -2231,7 +2313,7 @@ mod tests {
         assert_eq!(
             cells
                 .iter()
-                .find(|c| c.x == x as usize && c.y == y as usize)
+                .find(|c| c.x_usize() == x as usize && c.y_usize() == y as usize)
                 .unwrap()
                 .ch,
             '@'

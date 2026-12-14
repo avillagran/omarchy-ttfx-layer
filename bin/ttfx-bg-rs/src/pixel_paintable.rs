@@ -135,14 +135,7 @@ mod tests {
     #[ignore = "requires a GTK display; run this exact test in its own Xvfb process"]
     fn nearest_retained_bounded_updates_render_recolors_and_removals() {
         gtk4::init().unwrap();
-        let block = |x, y, color| crate::DirectCell {
-            x,
-            y,
-            ch: '█',
-            color,
-            background: None,
-            attrs: 0,
-        };
+        let block = |x, y, color| crate::DirectCell::styled(x, y, '█', color, 0);
         let mut atlas = crate::DirectGlyphAtlas::new(4, 4, 9.0);
         let renderer = gtk4::gsk::CairoRenderer::new();
         renderer.realize(None::<&gdk::Surface>).unwrap();
@@ -247,14 +240,7 @@ mod tests {
             .enumerate()
             .flat_map(|(y, line)| {
                 line.chars().enumerate().filter_map(move |(x, ch)| {
-                    (ch != ' ').then_some(crate::DirectCell {
-                        x,
-                        y,
-                        ch,
-                        color: (255, 255, 255),
-                        background: None,
-                        attrs: 0,
-                    })
+                    (ch != ' ').then_some(crate::DirectCell::styled(x, y, ch, (255, 255, 255), 0))
                 })
             })
             .collect();

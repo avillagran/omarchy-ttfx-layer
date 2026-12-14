@@ -142,8 +142,14 @@ fn scale(c: Color, k: f32) -> Color {
         (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
 }
+#[inline]
 fn mix(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0., 1.);
+    if t <= 0. {
+        return a;
+    }
+    if t >= 1. {
+        return b;
+    }
     (
         (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as i32 as u8,
         (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as i32 as u8,
@@ -676,7 +682,8 @@ struct Arc {
     age: f32,
 }
 struct Globe {
-    points: Vec<(f32, f32, bool)>,
+    /// Precomputed unit-sphere `(x, y, z, land)` coordinates (eliminates ~15,600 trig calls/frame).
+    points: Vec<(f32, f32, f32, bool)>,
     arcs: Vec<Arc>,
     spin: f32,
     spawn: f32,
@@ -708,7 +715,10 @@ impl Globe {
                 let y = 1. - (i as f32 + 0.5) / n as f32 * 2.;
                 let lat = y.asin().to_degrees();
                 let lon = ((i as f32 * golden) % TAU - PI).to_degrees();
-                (lat, lon, land(lat, lon))
+                let (la, lo) = (lat.to_radians(), lon.to_radians());
+                let (sa, ca) = la.sin_cos();
+                let (so, co) = lo.sin_cos();
+                (ca * so, -sa, ca * co, land(lat, lon))
             })
             .collect();
         Self {
@@ -781,8 +791,12 @@ impl Globe {
                 );
             }
         }
-        for &(lat, lon, land) in &self.points {
-            let p = self.place(lat, lon, 0., gaze);
+        let (ss, cs) = self.spin.sin_cos();
+        let (st, ct) = (0.35 + gaze.1 * 0.3).sin_cos();
+        for &(x0, y0, z0, land) in &self.points {
+            let x = x0 * cs + z0 * ss;
+            let z1 = z0 * cs - x0 * ss;
+            let p = (x, y0 * ct - z1 * st, y0 * st + z1 * ct);
             if p.2 < 0.05 {
                 continue;
             }
@@ -2902,12 +2916,44 @@ impl Showcase {
         }
     }
     pub(crate) fn draw(&self, cols: usize, rows: usize, aspect: f32, out: &mut Vec<DirectCell>) {
-        out.clear();
+        self.draw_into::<false>(cols, rows, aspect, out, None);
+    }
+    pub(crate) fn draw_frame(
+        &self,
+        cols: usize,
+        rows: usize,
+        aspect: f32,
+        out: &mut Vec<DirectCell>,
+        plane_ctx: Option<(&mut crate::frame_handoff::CellPlane, &mut crate::frame_handoff::GlyphTable)>,
+    ) -> (u64, bool) {
+        self.draw_into::<true>(cols, rows, aspect, out, plane_ctx)
+    }
+    fn draw_into<const PRINT: bool>(
+        &self,
+        cols: usize,
+        rows: usize,
+        aspect: f32,
+        out: &mut Vec<DirectCell>,
+        plane_ctx: Option<(&mut crate::frame_handoff::CellPlane, &mut crate::frame_handoff::GlyphTable)>,
+    ) -> (u64, bool) {
         if cols == 0 || rows == 0 {
-            return;
+            out.clear();
+            let print = if PRINT {
+                crate::interactive_tunnel::frame_print_finish(crate::interactive_tunnel::FRAME_PRINT_SEED, 0)
+            } else {
+                0
+            };
+            return (print, false);
         }
         let aspect = aspect.clamp(1., 4.);
         self.size.set(Some((cols, rows, aspect)));
+        let mask = crate::occlusion::current_mask(cols, rows);
+        let mut plane_ctx = plane_ctx;
+        if let (Some(sand), Some((plane, table))) = (self.sand.as_ref(), plane_ctx.as_mut()) {
+            if let Some(print) = sand.draw_plane(cols, rows, mask.as_ref(), plane, table) {
+                return (print, true);
+            }
+        }
         // The depth and cell buffers are about a megabyte: reuse them.
         let mut slot = self.raster.borrow_mut();
         let mut r = match slot.take() {
@@ -2915,12 +2961,19 @@ impl Showcase {
             _ => Raster::new(cols, rows),
         };
         // Cells opaque windows hide are neither shaded nor sent.
-        r.set_mask(crate::occlusion::current_mask(cols, rows));
+        r.set_mask(mask);
         let r = slot.insert(r);
         self.paint(r, cols, rows, aspect);
+        if let Some((plane, table)) = plane_ctx {
+            if r.is_dense_for_plane() {
+                let print = r.recycle_visible_to_plane_with_print(plane, table);
+                return (print, true);
+            }
+        }
         // Blank black cells only hid what was behind them; on screen they
         // are the same pixels as no cell, so they are not sent.
-        r.recycle_visible(out);
+        let print = if PRINT { r.recycle_visible_with_print(out) } else { r.recycle_visible(out); 0 };
+        (print, false)
     }
     fn paint(&self, r: &mut Raster, cols: usize, rows: usize, aspect: f32) {
         match self.kind {
@@ -3106,7 +3159,7 @@ mod tests {
                 s.draw(cols, rows, 1.75, &mut b);
                 assert!(
                     b.iter()
-                        .all(|c| c.x < cols && c.y < rows && !matches!(c.ch, ',' | ';' | '\n')),
+                        .all(|c| c.x_usize() < cols && c.y_usize() < rows && !matches!(c.ch, ',' | ';' | '\n')),
                     "{name}"
                 );
                 let keys = b
@@ -3149,7 +3202,7 @@ mod tests {
             assert_eq!(plain, paint(None), "{name} paints the same twice");
             for mask in &masks {
                 let mut want = plain.clone();
-                want.retain(|c| mask.visible(c.x, c.y));
+                want.retain(|c| mask.visible(c.x_usize(), c.y_usize()));
                 assert_eq!(paint(Some(mask)), want, "{name}");
             }
         }

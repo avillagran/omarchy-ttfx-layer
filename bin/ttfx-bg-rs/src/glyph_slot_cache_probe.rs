@@ -1,7 +1,7 @@
 use super::*;
 fn pair()->(GpuGrid,GpuGrid){let(mut a,mut b)=(GpuGrid::new(237,61,9.),GpuGrid::new(237,61,9.));a.slot_cache=None;b.slot_cache=Some(crate::glyph_slot_cache::SlotCache::new());a.set_size(2560,1600,2.);b.set_size(2560,1600,2.);(a,b)}
 fn equal(a:&GpuGrid,b:&GpuGrid){assert_eq!(a.fg,b.fg);assert_eq!(a.bg,b.bg);assert_eq!(a.slots,b.slots);assert_eq!(a.pending_masks,b.pending_masks);assert_eq!(a.atlas_reset,b.atlas_reset);}
-fn cells(keys:&[(char,u64)],step:usize)->Vec<DirectCell>{keys.iter().enumerate().map(|(i,&(ch,attrs))|DirectCell{x:i%237,y:i/237,ch,color:((i+step)as u8,255-step as u8,77),background:if i%7==0{Some((step as u8,9,99))}else{None},attrs}).collect()}
+fn cells(keys:&[(char,u64)],step:usize)->Vec<DirectCell>{keys.iter().enumerate().map(|(i,&(ch,attrs))|DirectCell::new(i%237,i/237,ch,((i+step)as u8,255-step as u8,77),if i%7==0{Some((step as u8,9,99))}else{None},attrs)).collect()}
 fn adversarial(n:usize)->Vec<(char,u64)>{use crate::glyph_slot_cache::SlotCache;let bucket=SlotCache::index(SlotCache::key('A',0).unwrap());(1..=0x10ffff).filter_map(char::from_u32).filter(|ch|SlotCache::index(SlotCache::key(*ch,0).unwrap())==bucket).take(n).map(|c|(c,0)).collect()}
 #[test]fn general_unicode_styles_collisions_reset_resize_and_slot_order_match(){
     assert_eq!(STYLE_BITS,crate::glyph_slot_cache::STYLE_MASK);

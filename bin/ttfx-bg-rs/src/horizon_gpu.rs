@@ -97,18 +97,26 @@ impl HorizonGpuFrame {
 pub const ATTR_DEPTH: u64 = 1 << 48;
 const ATTR_DEPTH_SHIFT: u32 = 32;
 /// Depth units per world unit: 16 bits cover `0..64`, a thousandth apart.
-const DEPTH_SCALE: f32 = 1024.;
+pub const DEPTH_SCALE: f32 = 1024.;
 const DEPTH_MAX_CODE: u32 = 65534;
+
+/// The bits a raster cell at view depth `z` adds to its `attrs` using a custom
+/// `scale` (units per world unit): nothing for infinity or depths beyond
+/// `DEPTH_MAX_CODE / scale`.
+pub fn depth_attrs_with_scale(z: f32, scale: f32) -> u64 {
+    if !(scale > 0. && z >= 0. && z < DEPTH_MAX_CODE as f32 / scale) {
+        return 0;
+    }
+    let code = ((z * scale) as u32).min(DEPTH_MAX_CODE);
+    ATTR_DEPTH | (code as u64) << ATTR_DEPTH_SHIFT
+}
 
 /// The bits a raster cell at view depth `z` adds to its `attrs`: nothing for
 /// what lies at infinity (stars) or beyond 64 units, which every disk, shadow
 /// and ring cell is nearer than anyway.
+#[allow(dead_code)]
 pub fn depth_attrs(z: f32) -> u64 {
-    if !(z >= 0. && z < DEPTH_MAX_CODE as f32 / DEPTH_SCALE) {
-        return 0;
-    }
-    let code = ((z * DEPTH_SCALE) as u32).min(DEPTH_MAX_CODE);
-    ATTR_DEPTH | (code as u64) << ATTR_DEPTH_SHIFT
+    depth_attrs_with_scale(z, DEPTH_SCALE)
 }
 
 /// The two bytes a cell's depth takes in the `bg` plane's otherwise unused
@@ -122,15 +130,22 @@ pub fn depth_bytes(attrs: u64) -> Option<[u8; 2]> {
     })
 }
 
+/// The depth the shader decodes from `depth_bytes` with `scale`; `INFINITY` for none.
+#[cfg(test)]
+pub fn decode_depth_with_scale(bytes: [u8; 2], scale: f32) -> f32 {
+    let inv = (bytes[0] as u32) << 8 | bytes[1] as u32;
+    if inv == 0 { f32::INFINITY } else { (0xffff - inv) as f32 / scale }
+}
+
 /// The depth the shader decodes from `depth_bytes`; `INFINITY` for none.
 #[cfg(test)]
 pub fn decode_depth(bytes: [u8; 2]) -> f32 {
-    let inv = (bytes[0] as u32) << 8 | bytes[1] as u32;
-    if inv == 0 { f32::INFINITY } else { (0xffff - inv) as f32 / DEPTH_SCALE }
+    decode_depth_with_scale(bytes, DEPTH_SCALE)
 }
 
 // ---------------------------------------------------------------- the link
 /// Shared by the producer thread and the layer that presents its frames.
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct HorizonLink {
     /// The producer drew an Event Horizon frame and would trace it on the GPU.
@@ -144,6 +159,7 @@ pub struct HorizonLink {
     published: Mutex<Option<HorizonGpuFrame>>,
 }
 
+#[allow(dead_code)]
 impl HorizonLink {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
@@ -161,14 +177,17 @@ impl HorizonLink {
     pub fn set_compiled(&self, ok: bool) {
         if ok {
             self.active.store(true, Ordering::Release);
+            crate::fps_governor::set_gpu_scene_active(true);
         } else {
             self.active.store(false, Ordering::Release);
             self.failed.store(true, Ordering::Release);
+            crate::fps_governor::set_gpu_scene_active(false);
         }
     }
     /// The layer went away: later frames trace on the CPU again.
     pub fn deactivate(&self) {
         self.active.store(false, Ordering::Release);
+        crate::fps_governor::set_gpu_scene_active(false);
     }
     /// Producer, holding the snapshot lock: the frame that goes with the cells.
     pub fn publish(&self, frame: Option<HorizonGpuFrame>) {
@@ -182,10 +201,13 @@ impl HorizonLink {
     }
 }
 
-/// `TTFX_BG_HORIZON_CPU=1` keeps the CPU ray trace everywhere.
+/// `TTFX_BG_HORIZON_CPU=1` or `TTFX_BG_SCENE_CPU=1` keeps the CPU ray trace everywhere.
 pub fn cpu_forced() -> bool {
     static FORCED: OnceLock<bool> = OnceLock::new();
-    *FORCED.get_or_init(|| std::env::var("TTFX_BG_HORIZON_CPU").ok().as_deref() == Some("1"))
+    *FORCED.get_or_init(|| {
+        std::env::var("TTFX_BG_HORIZON_CPU").ok().as_deref() == Some("1")
+            || std::env::var("TTFX_BG_SCENE_CPU").ok().as_deref() == Some("1")
+    })
 }
 
 thread_local! {
@@ -196,11 +218,13 @@ thread_local! {
 }
 
 /// The link of the producer running on this thread, if a layer presents it.
+#[allow(dead_code)]
 pub fn set_current(link: Option<Arc<HorizonLink>>) {
     CURRENT.with(|c| *c.borrow_mut() = link);
     STAGED.with(|s| *s.borrow_mut() = None);
 }
 
+#[allow(dead_code)]
 pub fn current() -> Option<Arc<HorizonLink>> {
     CURRENT.with(|c| c.borrow().clone())
 }
@@ -215,16 +239,20 @@ pub fn gpu_active() -> bool {
     if cpu_forced() {
         return false;
     }
-    CURRENT.with(|c| match c.borrow().as_ref() {
+    let via_horizon = CURRENT.with(|c| match c.borrow().as_ref() {
         Some(link) => {
             if !link.wanted.load(Ordering::Relaxed) {
                 link.wanted.store(true, Ordering::Release);
                 crate::frame_wakeup::notify_current();
             }
-            link.active()
+            Some(link.active())
         }
-        None => false,
-    })
+        None => None,
+    });
+    match via_horizon {
+        Some(active) => active,
+        None => crate::gpu_scene::gpu_active(crate::gpu_scene::SceneKind::Horizon),
+    }
 }
 
 /// Pretend, on this test thread, that a layer runs the shader.
@@ -253,6 +281,7 @@ pub fn take_staged() -> Option<HorizonGpuFrame> {
 pub const DISK_FRAGMENT: &str = r#"
 uniform sampler2D u_fg;
 uniform sampler2D u_bg;
+uniform int u_bg_used;
 uniform vec3 u_cam_pos;
 uniform vec3 u_cam_right;
 uniform vec3 u_cam_up;
@@ -333,7 +362,7 @@ int ramp_kind(float l) { return int(clamp(l, 0.0, 0.999) * 10.0) + 1; }
 
 void main() {
     ivec2 ic = ivec2(gl_FragCoord.xy);
-    vec4 bg = texelFetch(u_bg, ic, 0);
+    vec4 bg = u_bg_used != 0 ? texelFetch(u_bg, ic, 0) : vec4(0.0);
     int flags = int(bg.a * 255.0 + 0.5);
     // A cell with its own background (the FPS counter) always stays on top.
     if ((flags & 1) != 0) { frag = vec4(0.0); return; }
@@ -425,6 +454,7 @@ void main() {
 /// Lines of the cell fragment shader after which pass 2 lets a resolved disk
 /// cell replace the sparse one.
 pub const COMPOSITE_MARK: &str = "    int slot = int(fg.a * 255.0 + 0.5) + (flags >> 1) * 256;\n";
+#[allow(dead_code)]
 pub const COMPOSITE_INSERT: &str = r#"    if (all(greaterThanEqual(ic, u_hbounds.xy)) && all(lessThanEqual(ic, u_hbounds.zw))) {
         vec4 dk = texelFetch(u_disk, ic, 0);
         int kind = int(dk.a * 255.0 + 0.5);
@@ -435,9 +465,11 @@ pub const COMPOSITE_INSERT: &str = r#"    if (all(greaterThanEqual(ic, u_hbounds
         }
     }
 "#;
+#[allow(dead_code)]
 pub const COMPOSITE_UNIFORMS: &str = "uniform sampler2D u_disk;\nuniform ivec4 u_hbounds;\nuniform int u_ramp_slots[10];\n";
 
 /// The cell fragment shader with the disk composited over it.
+#[allow(dead_code)]
 pub fn composite_fragment(base: &str) -> Option<String> {
     base.contains(COMPOSITE_MARK).then(|| {
         format!("{COMPOSITE_UNIFORMS}{}", base.replacen(COMPOSITE_MARK, &format!("{COMPOSITE_MARK}{COMPOSITE_INSERT}"), 1))

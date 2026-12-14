@@ -11,6 +11,7 @@
 use super::super::{mix, noise, scale, Color, Rng};
 use super::{hash, Kit, Play, SandText};
 use crate::interactive_tunnel::Raster;
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 
 /// Band colours from bass to treble, mixed with sand.
@@ -65,7 +66,7 @@ pub(super) struct Spectrum {
     cols: usize,
     rows: usize,
     /// Sand per column, bottom grain first: a shade per grain.
-    stacks: Vec<Vec<u8>>,
+    stacks: Vec<VecDeque<u8>>,
     /// Glass and margins: sand never rests there.
     wall: Vec<bool>,
     /// Which band a column belongs to, and the nearest open column.
@@ -121,11 +122,11 @@ impl Spectrum {
     /// Lift the top grain of column `x` into the air with velocity `v`
     /// (columns and half rows per second).
     fn lift(&mut self, x: usize, v: (f32, f32), spin: f32) -> bool {
-        let Some(shade) = self.stacks.get_mut(x).and_then(|s| s.pop()) else {
+        let Some(shade) = self.stacks.get_mut(x).and_then(|s| s.pop_back()) else {
             return false;
         };
         if self.air.len() >= self.air_cap() {
-            self.stacks[x].push(shade);
+            self.stacks[x].push_back(shade);
             return false;
         }
         let y = (self.floor - self.stacks[x].len()) as f32 - 0.5;
@@ -274,7 +275,7 @@ impl Play for Spectrum {
         self.stacks = (0..cols)
             .map(|x| {
                 if self.wall[x] {
-                    return vec![];
+                    return VecDeque::new();
                 }
                 let b = &self.bands[self.band_of[x] as usize];
                 let mid = (b.x0 + b.x1) as f32 / 2.;
@@ -357,9 +358,7 @@ impl Play for Spectrum {
             while self.bands[i].drain >= 1. {
                 self.bands[i].drain -= 1.;
                 let x = x0 + ((self.rng.next() * (x1 - x0) as f32) as usize).min(x1 - x0 - 1);
-                if !self.stacks[x].is_empty() {
-                    self.stacks[x].remove(0);
-                }
+                let _ = self.stacks[x].pop_front();
             }
         }
         // The hair dryer blows the surface it passes over.
@@ -502,7 +501,7 @@ impl Play for Spectrum {
                         }
                     }
                     if self.stacks[at].len() < room {
-                        self.stacks[at].push(shade.wrapping_add(m.wrapping_mul(37)));
+                        self.stacks[at].push_back(shade.wrapping_add(m.wrapping_mul(37)));
                     }
                 }
                 continue;
@@ -536,8 +535,8 @@ impl Play for Spectrum {
                         // slumps as fast on a fine grid as on a coarse one.
                         let slide = ((h - self.stacks[o].len() - rough + 1) / 2).max(1);
                         for _ in 0..slide {
-                            let g = self.stacks[x].pop().unwrap();
-                            self.stacks[o].push(g);
+                            let g = self.stacks[x].pop_back().unwrap();
+                            self.stacks[o].push_back(g);
                         }
                         break;
                     }

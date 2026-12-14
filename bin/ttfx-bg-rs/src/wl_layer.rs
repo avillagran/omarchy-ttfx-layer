@@ -160,14 +160,16 @@ impl Egl {
         })
     }
 
-    /// Frames since this back buffer was last shown; 0 means unknown content.
-    unsafe fn buffer_age(&self) -> usize {
+    /// Frames since this back buffer was last shown; `Some(0)` means a freshly
+    /// allocated back buffer with uninitialized contents, `None` means
+    /// `EGL_EXT_buffer_age` is unsupported by this driver.
+    unsafe fn buffer_age(&self) -> Option<usize> {
         let mut age = 0;
         if eglQuerySurface(self.display, self.surface, EGL_BUFFER_AGE_EXT, &mut age) == 0 {
             eglGetError();
-            return 0;
+            return None;
         }
-        age.max(0) as usize
+        Some(age.max(0) as usize)
     }
 
     unsafe fn ensure_surface(&mut self, wl_surface: &WlSurface, width: i32, height: i32) -> Result<()> {
@@ -192,14 +194,15 @@ impl Egl {
     }
 
     /// `rects` are top-left based buffer pixels; `None` damages everything.
-    unsafe fn swap(&self, rects: Option<&[[i32; 4]]>, height: i32) -> bool {
+    unsafe fn swap(&self, rects: Option<&[[i32; 4]]>, height: i32, flat: &mut Vec<i32>) -> bool {
         match (rects, self.swap_with_damage) {
             (Some(rects), Some(swap)) if !rects.is_empty() => {
                 // EGL damage rectangles have a bottom-left origin.
-                let flat: Vec<i32> = rects
-                    .iter()
-                    .flat_map(|r| [r[0], height - r[1] - r[3], r[2], r[3]])
-                    .collect();
+                flat.clear();
+                flat.reserve(rects.len() * 4);
+                for r in rects {
+                    flat.extend_from_slice(&[r[0], height - r[1] - r[3], r[2], r[3]]);
+                }
                 swap(self.display, self.surface, flat.as_ptr(), rects.len() as i32) != 0
             }
             _ => eglSwapBuffers(self.display, self.surface) != 0,
@@ -355,8 +358,14 @@ pub struct LayerSpec {
     pub cell_px: f64,
     pub opaque: bool,
     pub show_fps: bool,
-    /// The producer's Event Horizon link: its disk is traced here on the GPU.
-    pub horizon: Option<Arc<crate::horizon_gpu::HorizonLink>>,
+    /// The producer's GPU Pass-1 scene link (`event-horizon`, `load-canyon`, `neon-avenue`).
+    pub gpu_scene: Option<Arc<crate::gpu_scene::SceneLink>>,
+    /// Optional non-zero 64-bit frame fingerprint written by the producer under
+    /// the snapshot lock for O(1) handoff equality.
+    pub fingerprint: Option<Arc<AtomicU64>>,
+    /// Optional dense `CellPlane` handoff channel (O(1) swap into `GpuGrid::fg`
+    /// for dense scenes, falling back automatically to `DirectCell` for sparse).
+    pub plane_channel: Option<Arc<frame_handoff::CellPlaneChannel>>,
 }
 
 /// Below this height in logical pixels a cell cannot carry a legible character.
@@ -398,13 +407,8 @@ fn counter_dot_cells(buffer: (i32, i32), cols: usize, rows: usize, scale: f64) -
 /// "FPS nn" in the bottom-left corner, sized for the screen rather than the
 /// grid. Returns the cells and the columns and rows they cover.
 fn counter_cells(text: &str, rows: usize, dot: Option<(usize, usize)>) -> (Vec<DirectCell>, usize, usize) {
-    let cell = |x, y, lit: Option<char>| DirectCell {
-        x,
-        y,
-        ch: lit.unwrap_or(' '),
-        color: (0xee, 0xee, 0xee),
-        background: Some((0, 0, 0)),
-        attrs: 0,
+    let cell = |x, y, lit: Option<char>| {
+        DirectCell::new(x, y, lit.unwrap_or(' '), (0xee, 0xee, 0xee), Some((0, 0, 0)), 0)
     };
     let bottom = rows.saturating_sub(1);
     let Some((dot_cols, dot_rows)) = dot else {
@@ -475,7 +479,17 @@ pub fn run(
     if connector.is_some() {
         crate::occlusion::start();
     }
+    let _occlusion_wakeup = connector.as_ref().map(|_| {
+        let w = wakeup.clone();
+        crate::occlusion::register_wakeup(Arc::new(move || {
+            let _ = w.notify();
+        }))
+    });
     let mut cull = Cull::default();
+    let mut cached_view_gen: Option<u64> = None;
+    let mut cached_view: Option<crate::occlusion::MonitorView> = None;
+    let mut cached_shown_key: Option<(Option<u64>, (i32, i32))> = None;
+    let mut cached_has_shown = false;
 
     let surface = compositor.create_surface(&qh, ());
     let layer = layer_shell.get_layer_surface(
@@ -509,21 +523,42 @@ pub fn run(
     let mut grid = GpuGrid::with_profile(spec.cols, spec.rows, spec.cell_px, profile);
     let mut pipeline: Option<GpuPipeline> = None;
     let mut visible = Vec::<DirectCell>::new();
+    let mut visible_plane = frame_handoff::CellPlane::default();
+    let mut consumer_epoch = 0u64;
+    let mut consumer_glyphs: Vec<(char, u64)> = Vec::new();
+    let mut plane_active = false;
+    let mut plane_loaded = false;
+    let mut overlay_changed = false;
+    let mut visible_fp = 0u64;
     let consumed = std::cell::Cell::new(0u64);
     let mut dirty = true;
+    let mut warmup_draws = 0u8;
     let mut buffer = (0, 0);
+    let mut full_init_frames: u8 = 4;
     let mut fps_text = String::from("FPS --");
     let mut fps_meter = (std::time::Instant::now(), 0u32);
     let counter_flag = crate::fps_governor::counter_flag();
     let mut show_fps = spec.show_fps;
     let mut counter_checked = std::time::Instant::now();
-    let mut frame: Vec<DirectCell> = Vec::new();
-    // The Event Horizon disk of the frame consumed, and of the frame drawn.
-    let mut horizon: Option<crate::horizon_gpu::HorizonGpuFrame> = None;
-    let mut horizon_drawn: Option<crate::horizon_gpu::HorizonGpuFrame> = None;
+    let mut counter_buf: Vec<DirectCell> = Vec::new();
+    let mut counter_key: Option<(String, (i32, i32), i32)> = None;
+    // The Pass-1 GPU scene of the frame consumed, and of the frame drawn.
+    let mut gpu_scene: Option<Arc<crate::gpu_scene::GpuSceneFrame>> = None;
+    let mut gpu_scene_drawn: Option<Arc<crate::gpu_scene::GpuSceneFrame>> = None;
     // Damage of recent frames, newest first; None = the whole surface.
+    // Popped Vec<bool> buffers are recycled through `tile_pool` to avoid
+    // per-frame heap allocations.
     const AGE_HISTORY: usize = 4;
-    let mut history: std::collections::VecDeque<Option<Vec<bool>>> = std::collections::VecDeque::new();
+    let mut history: std::collections::VecDeque<Option<Vec<bool>>> = std::collections::VecDeque::with_capacity(AGE_HISTORY + 1);
+    let mut tile_pool: Vec<Vec<bool>> = Vec::with_capacity(AGE_HISTORY + 1);
+    let mut tiles_buf: Vec<bool> = Vec::new();
+    let mut union_buf: Vec<bool> = Vec::new();
+    let mut shown_buf: Vec<[i32; 4]> = Vec::new();
+    let mut damage_buf: Vec<[i32; 4]> = Vec::new();
+    let mut report_buf: Vec<[i32; 4]> = Vec::new();
+    let mut clip_buf: Vec<[i32; 4]> = Vec::new();
+    let mut tmp_rects: Vec<[i32; 4]> = Vec::new();
+    let mut flat_buf: Vec<i32> = Vec::with_capacity(32);
     let policy = damage_policy();
     // TTFX_BG_WL_STATS=1 logs per-stage frame timings every 5 seconds.
     let mut stats = (std::env::var("TTFX_BG_WL_STATS").ok().as_deref() == Some("1")).then(Stats::default);
@@ -546,6 +581,7 @@ pub fn run(
                     let size = ((w.max(1) as i32) * scale, (h.max(1) as i32) * scale);
                     if size != buffer {
                         buffer = size;
+                        full_init_frames = 4;
                         unsafe { egl.ensure_surface(&surface, size.0, size.1)? };
                         if pipeline.is_none() {
                             crate::gpu_grid::load_gl();
@@ -565,12 +601,46 @@ pub fn run(
                 if (!defer_consume || !state.frame_pending) && generation.load(Ordering::Acquire) != consumed.get() {
                     let tc = std::time::Instant::now();
                     let mut incoming = None;
-                    let update = frame_handoff::consume_latest_with(&snapshot, &generation, &consumed, &mut visible, false, || {
-                        incoming = spec.horizon.as_ref().and_then(|link| link.take_published());
-                    });
-                    if update.new_frame && incoming != horizon {
-                        // The disk moved even if no sparse cell did.
-                        horizon = incoming;
+                    let update = match frame_handoff::consume_latest_plane_or_cells(
+                        &snapshot,
+                        &generation,
+                        &consumed,
+                        &mut visible,
+                        spec.plane_channel.as_deref(),
+                        &mut visible_plane,
+                        &mut consumer_epoch,
+                        &mut consumer_glyphs,
+                        false,
+                        spec.fingerprint.as_deref(),
+                        &mut visible_fp,
+                        || {
+                            incoming = spec.gpu_scene.as_ref().and_then(|link| link.take_published());
+                        },
+                    ) {
+                        frame_handoff::ConsumedFrame::Unchanged { redraw } => {
+                            frame_handoff::FrameUpdate { new_frame: false, redraw }
+                        }
+                        frame_handoff::ConsumedFrame::Plane(u) => {
+                            plane_active = true;
+                            if u.redraw {
+                                plane_loaded = false;
+                            }
+                            u
+                        }
+                        frame_handoff::ConsumedFrame::Cells(u) => {
+                            plane_active = false;
+                            plane_loaded = false;
+                            u
+                        }
+                    };
+                    let scene_changed = match (&incoming, &gpu_scene) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && a.print() != b.print(),
+                        _ => true,
+                    };
+                    if update.new_frame && scene_changed {
+                        // The Pass-1 scene moved even if no sparse cell did.
+                        gpu_scene = incoming;
                         dirty = true;
                     }
                     if let Some(s) = stats.as_mut() {
@@ -598,163 +668,273 @@ pub fn run(
                     }
                 }
 
-                // The producer wants the Event Horizon shader: compile it once,
-                // and let its frames skip the CPU trace only if that worked.
-                if let (Some(link), Some(pipeline)) = (spec.horizon.as_ref(), pipeline.as_mut()) {
-                    if link.wanted() && !link.active() && !link.failed() && !crate::horizon_gpu::cpu_forced() {
-                        let ok = unsafe { pipeline.ensure_horizon() };
-                        link.set_compiled(ok);
+                // Compile any newly requested Pass-1 GPU scene shader once, and
+                // let the producer switch to the GPU route only if that worked.
+                if let (Some(link), Some(pipeline)) = (spec.gpu_scene.as_ref(), pipeline.as_mut()) {
+                    let pending = link.pending_compile_mask();
+                    if pending != 0 {
+                        let mut compiled_any = false;
+                        for kind in crate::gpu_scene::SceneKind::ALL {
+                            if pending & kind.bit() != 0 && !crate::gpu_scene::cpu_forced(kind) {
+                                let ok = unsafe { pipeline.ensure_scene(kind) };
+                                link.set_compiled(kind, ok);
+                                compiled_any = true;
+                            }
+                        }
+                        if compiled_any {
+                            trim_glibc_heap();
+                        }
                     }
                 }
 
                 // What opaque windows leave on show; a new region repaints all of it.
-                let view = connector.as_deref().and_then(crate::occlusion::view_of);
-                if cull.observe(view.as_ref().map(|v| v.rects_gen)) {
-                    history.clear();
-                    dirty = true;
-                }
-                let shown: Option<Vec<[i32; 4]>> = view.as_ref().and_then(|v| v.opaque_visible_rects.as_ref()).map(|rects| {
-                    // The producers' margin, in this buffer's pixels.
-                    let cells = crate::occlusion::MASK_MARGIN as i32;
-                    let pad = (cells * (buffer.0 + spec.cols as i32 - 1) / spec.cols.max(1) as i32, cells * (buffer.1 + spec.rows as i32 - 1) / spec.rows.max(1) as i32);
-                    visible_px(rects, buffer, pad)
-                });
-                if dirty && !state.frame_pending && shown.as_ref().is_some_and(Vec::is_empty) {
-                    // Opaque windows cover the whole output: nothing to draw
-                    // or present until some of it shows again.
-                    dirty = false;
-                    if let Some(s) = stats.as_mut() {
-                        s.culled += 1;
+                // Check the lock-free `view_generation()` first so idle/pending
+                // iterations never take the occlusion mutex or clone `MonitorView`.
+                if let Some(conn_name) = connector.as_deref() {
+                    let vg = crate::occlusion::view_generation();
+                    if cached_view_gen != Some(vg) {
+                        cached_view_gen = Some(vg);
+                        cached_view = crate::occlusion::view_of(conn_name);
+                        cached_shown_key = None;
+                        if cull.observe(cached_view.as_ref().map(|v| v.rects_gen)) {
+                            for old in history.drain(..).flatten() {
+                                tile_pool.push(old);
+                            }
+                            dirty = true;
+                        }
                     }
                 }
                 if dirty && !state.frame_pending {
-                    if let Some(pipeline) = pipeline.as_mut() {
+                    let shown_key = (cached_view_gen, buffer);
+                    if cached_shown_key != Some(shown_key) {
+                        cached_shown_key = Some(shown_key);
+                        cached_has_shown = if let Some(rects) = cached_view.as_ref().and_then(|v| v.opaque_visible_rects.as_ref()) {
+                            // The producers' margin, in this buffer's pixels.
+                            let cells = crate::occlusion::MASK_MARGIN as i32;
+                            let pad = (
+                                cells * (buffer.0 + spec.cols as i32 - 1) / spec.cols.max(1) as i32,
+                                cells * (buffer.1 + spec.rows as i32 - 1) / spec.rows.max(1) as i32,
+                            );
+                            visible_px_into(rects, buffer, pad, &mut shown_buf);
+                            true
+                        } else {
+                            false
+                        };
+                    }
+                    let shown: Option<&[[i32; 4]]> = cached_has_shown.then_some(shown_buf.as_slice());
+                    if shown.is_some_and(<[[i32; 4]]>::is_empty) {
+                        // Opaque windows cover the whole output: nothing to draw
+                        // or present until some of it shows again.
+                        dirty = false;
+                        if let Some(s) = stats.as_mut() {
+                            s.culled += 1;
+                        }
+                    } else if let Some(pipeline) = pipeline.as_mut() {
                         dirty = false;
                         grid.set_size(buffer.0, buffer.1, scale as f64);
-                        let cells: &[DirectCell] = if show_fps {
-                            let dot = counter_dot_cells(buffer, spec.cols, spec.rows, scale as f64);
-                            let (counter, width, height) = counter_cells(&fps_text, spec.rows, dot);
-                            frame.clear();
-                            frame.extend(visible.iter().filter(|c| !(c.y + height >= spec.rows && c.x < width)).cloned());
-                            frame.extend(counter);
-                            &frame
-                        } else {
-                            &visible
-                        };
+                        if show_fps {
+                            let need_rebuild = counter_key
+                                .as_ref()
+                                .is_none_or(|(t, b, sc)| *t != fps_text || *b != buffer || *sc != scale);
+                            if need_rebuild {
+                                let dot = counter_dot_cells(buffer, spec.cols, spec.rows, scale as f64);
+                                let (counter, _, _) = counter_cells(&fps_text, spec.rows, dot);
+                                counter_buf = counter;
+                                counter_key = Some((fps_text.clone(), buffer, scale));
+                                overlay_changed = true;
+                            }
+                        }
+                        let overlay: &[DirectCell] = if show_fps { &counter_buf } else { &[] };
                         let t0 = std::time::Instant::now();
-                        // The shader names the ramp glyphs by atlas slot.
-                        grid.want_ramp(horizon.is_some());
-                        if let Err(error) = grid.fill(cells) {
+                        // Pass-1 GPU scenes address their glyph table by atlas slot.
+                        grid.want_glyphs(gpu_scene.as_ref().map_or(&[], |s| s.glyphs()));
+                        if plane_active {
+                            if !plane_loaded {
+                                if let Err(error) = grid.fill_from_plane(&mut visible_plane, &consumer_glyphs, overlay) {
+                                    eprintln!("wayland layer: {error:?}");
+                                } else {
+                                    plane_loaded = true;
+                                    overlay_changed = false;
+                                }
+                            } else {
+                                if let Err(error) = grid.sync_plane_glyphs(consumer_epoch, &consumer_glyphs) {
+                                    eprintln!("wayland layer: {error:?}");
+                                }
+                                if overlay_changed && show_fps {
+                                    if let Err(error) = grid.repatch_loaded_overlay(overlay) {
+                                        eprintln!("wayland layer: {error:?}");
+                                    }
+                                    overlay_changed = false;
+                                }
+                            }
+                        } else if let Err(error) = grid.fill_with_overlay(&visible, overlay) {
                             eprintln!("wayland layer: {error:?}");
                         }
                         let t1 = std::time::Instant::now();
-                        let mut tiles = grid.damage_tiles();
-                        // A disk frame moves every cell of its rectangle, and
-                        // the rectangle it leaves must be repainted too.
-                        if horizon != horizon_drawn {
-                            if let Some(t) = tiles.as_mut() {
-                                for f in [horizon, horizon_drawn].iter().flatten().filter(|f| f.has_disk()) {
-                                    grid.damage_cells(t, f.disk_bounds);
+                        let full_motion_gpu = gpu_scene.as_ref().is_some_and(|s| s.is_full_motion())
+                            || gpu_scene_drawn.as_ref().is_some_and(|s| s.is_full_motion());
+                        let has_tiles = if full_motion_gpu {
+                            grid.skip_damage_full_motion();
+                            false
+                        } else {
+                            grid.damage_tiles_into(&mut tiles_buf)
+                        };
+                        // P4 — Dense & full-motion GPU mesh short-circuit: skip
+                        // tiles_to_rects, history union, and coalesce_rects;
+                        // report full surface damage (still restricted to `shown`).
+                        let use_tiles = has_tiles && !grid.is_damage_dense() && !full_motion_gpu;
+                        // Event Horizon moves every cell of its disk rectangle;
+                        // keep exact disk_bounds partial damage unchanged.
+                        let scene_diff = match (&gpu_scene, &gpu_scene_drawn) {
+                            (None, None) => false,
+                            (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && a.print() != b.print(),
+                            _ => true,
+                        };
+                        if use_tiles && scene_diff {
+                            for f in [&gpu_scene, &gpu_scene_drawn].into_iter().flatten() {
+                                if let crate::gpu_scene::GpuSceneFrame::Horizon(hf) = f.as_ref() {
+                                    if hf.has_disk() {
+                                        grid.damage_cells(&mut tiles_buf, hf.disk_bounds);
+                                    }
                                 }
                             }
                         }
-                        let damage = tiles.as_ref().map(|t| grid.tiles_to_rects(t));
+                        if use_tiles {
+                            grid.tiles_to_rects_into(&tiles_buf, &mut damage_buf);
+                        }
                         let t2 = std::time::Instant::now();
                         let reveal = cull.reveal;
-                        if reveal || damage.as_ref().is_none_or(|rects| !rects.is_empty()) {
+                        if reveal || !use_tiles || !damage_buf.is_empty() {
                             // What the compositor is told to repaint; None = everything.
-                            let report: Option<Vec<[i32; 4]>> = match (policy, &damage) {
-                                _ if reveal => None,
-                                (DamagePolicy::Full, _) | (_, None) => None,
-                                (DamagePolicy::Min, Some(_)) => Some(vec![[0, 0, 1, 1]]),
-                                (DamagePolicy::Rects(max), Some(rects)) => {
-                                    let mut rects = rects.clone();
-                                    crate::gpu_grid::coalesce_rects(&mut rects, max);
-                                    Some(rects)
+                            let mut has_report = false;
+                            match (policy, use_tiles) {
+                                _ if reveal => {}
+                                (DamagePolicy::Full, _) | (_, false) => {}
+                                (DamagePolicy::Min, true) => {
+                                    report_buf.clear();
+                                    report_buf.push([0, 0, 1, 1]);
+                                    has_report = true;
                                 }
-                            };
+                                (DamagePolicy::Rects(max), true) => {
+                                    report_buf.clear();
+                                    report_buf.extend_from_slice(&damage_buf);
+                                    crate::gpu_grid::coalesce_rects(&mut report_buf, max);
+                                    has_report = true;
+                                }
+                            }
                             // Hidden pixels are not news to the compositor. When
                             // opaque windows punch a hole in the middle, the
                             // visible border splits into up to 4 strips; allow
                             // enough rects (up to Hyprland's 8-rect damage limit)
                             // so coalescing never bridges back across the hole.
-                            let max_report = shown.as_ref().map_or(0, Vec::len).clamp(0, 8);
-                            let report = restrict(report, shown.as_deref()).map(|mut rects| {
+                            let max_report = shown.map_or(0, <[[i32; 4]]>::len).clamp(0, 8);
+                            has_report = restrict_into(has_report, &mut report_buf, shown, &mut tmp_rects);
+                            if has_report {
                                 if let DamagePolicy::Rects(max) = policy {
-                                    crate::gpu_grid::coalesce_rects(&mut rects, max.max(max_report));
+                                    crate::gpu_grid::coalesce_rects(&mut report_buf, max.max(max_report));
                                 }
-                                rects
-                            });
+                            }
                             // Nothing that shows changed: no draw, no swap. The
                             // back buffers stay as they were, and the history
                             // with them; revealing what changed meanwhile bumps
                             // the generation and repaints all that shows.
-                            if report.as_ref().is_some_and(Vec::is_empty) {
+                            if has_report && report_buf.is_empty() {
                                 if let Some(s) = stats.as_mut() {
                                     s.culled += 1;
                                 }
                                 continue;
                             }
+                            let report: Option<&[[i32; 4]]> = has_report.then_some(report_buf.as_slice());
                             surface.frame(&qh, ());
                             state.frame_pending = true;
                             unsafe {
                                 gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
                                 gl::Viewport(0, 0, buffer.0, buffer.1);
+                                pipeline.set_target_state(Some((0, [0, 0, buffer.0, buffer.1])));
                                 // The back buffer is `age` frames old: repaint what changed
                                 // in the frames it missed plus this frame's damage.
-                                let age = egl.buffer_age();
-                                let clip: Option<Vec<[i32; 4]>> = match &tiles {
-                                    Some(current) if age >= 1 && age - 1 <= history.len() => {
-                                        let missed: Vec<_> = history.iter().take(age - 1).collect();
-                                        if missed.iter().any(|h| h.is_none()) {
-                                            None
-                                        } else {
-                                            let mut union = current.clone();
-                                            for old in missed.into_iter().flatten() {
-                                                for (u, o) in union.iter_mut().zip(old) {
-                                                    *u |= *o;
-                                                }
+                                // A freshly allocated swapchain buffer (`age == Some(0)` or
+                                // initial frames after creation/resize) holds uninitialized
+                                // GPU memory (e.g. bright magenta on Apple AGX), so paint it
+                                // whole before scissor-culling takes over on subsequent frames.
+                                const MAX_CLIP_RECTS: usize = 8;
+                                let age_opt = egl.buffer_age();
+                                let fresh_backbuffer = full_init_frames > 0 || age_opt == Some(0);
+                                let age = age_opt.unwrap_or(0);
+                                let mut has_clip = false;
+                                if !bench_full_clip && !reveal && !fresh_backbuffer && use_tiles && age >= 1 && age - 1 <= history.len() {
+                                    let any_full = history.iter().take(age - 1).any(Option::is_none);
+                                    if !any_full {
+                                        union_buf.clear();
+                                        union_buf.extend_from_slice(&tiles_buf);
+                                        for old in history.iter().take(age - 1).flatten() {
+                                            for (u, o) in union_buf.iter_mut().zip(old) {
+                                                *u |= *o;
                                             }
-                                            Some(grid.tiles_to_rects(&union))
+                                        }
+                                        grid.tiles_to_rects_into(&union_buf, &mut clip_buf);
+                                        // Every clip rectangle is its own draw call. Once there
+                                        // are many scattered tiles (e.g. twinkling stars across a
+                                        // dense grid) or they cover most of the surface, one full
+                                        // 3-vertex draw is far cheaper than dozens of scissor
+                                        // calls, especially on TBDR GPUs like Apple AGX.
+                                        let covered: i64 = clip_buf.iter().map(|r| r[2] as i64 * r[3] as i64).sum();
+                                        if clip_buf.len() <= MAX_CLIP_RECTS && covered * 2 < buffer.0 as i64 * buffer.1 as i64 {
+                                            has_clip = true;
                                         }
                                     }
-                                    _ => None,
-                                };
-                                let clip = if bench_full_clip { None } else { clip };
-                                // Every clip rectangle is its own draw call. Once there
-                                // are many scattered tiles (e.g. twinkling stars across a
-                                // dense grid) or they cover most of the surface, one full
-                                // 3-vertex draw is far cheaper than dozens of scissor
-                                // calls, especially on TBDR GPUs like Apple AGX.
-                                const MAX_CLIP_RECTS: usize = 8;
-                                let clip = clip.filter(|rects| {
-                                    rects.len() <= MAX_CLIP_RECTS && {
-                                        let covered: i64 = rects.iter().map(|r| r[2] as i64 * r[3] as i64).sum();
-                                        covered * 2 < buffer.0 as i64 * buffer.1 as i64
+                                }
+                                // Only what opaque windows leave on show (except on freshly
+                                // allocated swapchain buffers, which must be initialized whole).
+                                if !fresh_backbuffer {
+                                    has_clip = restrict_into(has_clip, &mut clip_buf, shown, &mut tmp_rects);
+                                    if has_clip {
+                                        cap_clip_rects(&mut clip_buf, shown, MAX_CLIP_RECTS);
                                     }
-                                });
-                                // A new visible region: all of it is repainted.
-                                let clip = if reveal { None } else { clip };
-                                // Only what opaque windows leave on show.
-                                let clip = restrict(clip, shown.as_deref());
+                                }
+                                let clip: Option<&[[i32; 4]]> = has_clip.then_some(clip_buf.as_slice());
                                 // Cell rows under opaque windows are not uploaded;
                                 // they are sent once they show again.
-                                if reveal && grid.has_stale_rows() {
+                                if (reveal || fresh_backbuffer) && grid.has_stale_rows() {
                                     grid.mark_upload_full();
                                 }
-                                grid.set_upload_row_limit(if reveal { None } else { shown.as_deref().and_then(|s| grid.rows_covering(s)) });
-                                pipeline.set_horizon_frame(horizon);
-                                if bench_draw && clip.as_ref().is_none_or(|rects| !rects.is_empty()) {
-                                    pipeline.draw(&mut grid, true, spec.opaque, clip.as_deref());
+                                grid.set_upload_row_limit(if reveal || fresh_backbuffer { None } else { shown.and_then(|s| grid.rows_covering(s)) });
+                                if full_init_frames > 0 {
+                                    full_init_frames -= 1;
                                 }
-                                horizon_drawn = horizon;
+                                pipeline.set_scene_frame(gpu_scene.clone());
+                                if bench_draw && clip.is_none_or(|rects| !rects.is_empty()) {
+                                    pipeline.draw(&mut grid, true, spec.opaque, clip);
+                                }
+                                let runtime_failed = pipeline.take_runtime_failure_mask();
+                                if runtime_failed != 0 {
+                                    if let Some(link) = spec.gpu_scene.as_ref() {
+                                        for kind in crate::gpu_scene::SceneKind::ALL {
+                                            if runtime_failed & kind.bit() != 0 {
+                                                link.mark_failed(kind);
+                                            }
+                                        }
+                                    }
+                                }
+                                gpu_scene_drawn = gpu_scene.clone();
                                 let t3 = std::time::Instant::now();
-                                let clip_rects = clip.as_ref().map_or(1, Vec::len);
+                                let clip_rects = clip.map_or(1, <[[i32; 4]]>::len);
                                 // After a reveal the other back buffers are stale
                                 // wherever the region grew: they repaint it whole.
-                                history.push_front(if reveal { None } else { tiles.clone() });
+                                if reveal || !use_tiles {
+                                    history.push_front(None);
+                                } else {
+                                    let mut saved = tile_pool.pop().unwrap_or_default();
+                                    saved.clear();
+                                    saved.extend_from_slice(&tiles_buf);
+                                    history.push_front(Some(saved));
+                                }
                                 cull.reveal = false;
-                                history.truncate(AGE_HISTORY);
+                                while history.len() > AGE_HISTORY {
+                                    if let Some(Some(evicted)) = history.pop_back() {
+                                        tile_pool.push(evicted);
+                                    }
+                                }
                                 if let Some(p) = state.probe.as_mut() {
                                     p.submitted += 1;
                                     if let Some(manager) = presentation.as_ref() {
@@ -764,8 +944,14 @@ pub fn run(
                                         } else { p.record(json!({"event":"feedback_limit", "id":p.submitted})); }
                                     }
                                 }
-                                if !egl.swap(report.as_deref(), buffer.1) {
+                                if !egl.swap(report, buffer.1, &mut flat_buf) {
                                     bail!("eglSwapBuffers failed: {:#x}", eglGetError());
+                                }
+                                if warmup_draws < 2 {
+                                    warmup_draws += 1;
+                                    if warmup_draws == 2 {
+                                        trim_glibc_heap();
+                                    }
                                 }
                                 if let Some(p) = state.probe.as_mut() {
                                     let t4 = std::time::Instant::now();
@@ -787,7 +973,7 @@ pub fn run(
                                         *sum += d.as_micros();
                                     }
                                     let surface_area = buffer.0 as i64 * buffer.1 as i64;
-                                    let (sent, area) = report.as_ref().map_or((1, surface_area), |r| {
+                                    let (sent, area) = report.map_or((1, surface_area), |r| {
                                         (r.len(), r.iter().copied().map(crate::gpu_grid::rect_area).sum())
                                     });
                                     s.frames += 1;
@@ -827,10 +1013,10 @@ pub fn run(
                     libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: wakeup.fd(), events: libc::POLLIN, revents: 0 },
                 ];
-                // A region that may change wakes the loop sooner, so what a
-                // window uncovers is repainted promptly even in a still scene.
-                let timeout = if view.as_ref().is_some_and(|v| v.opaque_visible_rects.is_some()) { 100 } else { 500 };
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+                // Event-driven wakeup: producer frames, Wayland events,
+                // occlusion visibility/rect callbacks, and shutdown all wake
+                // `wl_fd` or `wakeup.fd()` directly — zero idle polling.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
                 if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
                     guard.read()?;
                 } else {
@@ -845,8 +1031,8 @@ pub fn run(
         frame_loop()
     };
 
-    // Frames after this layer trace their disk on the CPU again.
-    if let Some(link) = spec.horizon.as_ref() { link.deactivate(); }
+    // Frames after this layer fall back to the CPU again.
+    if let Some(link) = spec.gpu_scene.as_ref() { link.deactivate(); }
     if let Some(pipeline)=pipeline.as_mut(){let events=unsafe{pipeline.finish_timing()};if let Some(p)=state.probe.as_mut(){for e in events{p.record(e);}}}
 
     // Unmap, then destroy, and let the compositor handle each step while this
@@ -894,23 +1080,35 @@ impl Cull {
 const MAX_VISIBLE_RECTS: usize = 8;
 
 /// Normalised opaque-visible rectangles as top-left based buffer pixels,
-/// grown by `pad` and clipped to the buffer, merged to a few.
-fn visible_px(rects: &[[f32; 4]], buffer: (i32, i32), pad: (i32, i32)) -> Vec<[i32; 4]> {
+/// grown by `pad` and clipped to the buffer, merged to a few (reusing `out`).
+fn visible_px_into(rects: &[[f32; 4]], buffer: (i32, i32), pad: (i32, i32), out: &mut Vec<[i32; 4]>) {
+    out.clear();
     let (w, h) = (buffer.0.max(0), buffer.1.max(0));
-    let mut out: Vec<[i32; 4]> = rects.iter().filter(|r| r.iter().all(|v| v.is_finite()) && r[2] > 0. && r[3] > 0.).filter_map(|r| {
+    for r in rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0. || r[3] <= 0. {
+            continue;
+        }
         let x0 = ((r[0] as f64 * w as f64).floor() as i64 - pad.0 as i64).clamp(0, w as i64) as i32;
         let y0 = ((r[1] as f64 * h as f64).floor() as i64 - pad.1 as i64).clamp(0, h as i64) as i32;
         let x1 = (((r[0] + r[2]) as f64 * w as f64).ceil() as i64 + pad.0 as i64).clamp(0, w as i64) as i32;
         let y1 = (((r[1] + r[3]) as f64 * h as f64).ceil() as i64 + pad.1 as i64).clamp(0, h as i64) as i32;
-        (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
-    }).collect();
-    crate::gpu_grid::coalesce_rects(&mut out, MAX_VISIBLE_RECTS);
+        if x1 > x0 && y1 > y0 {
+            out.push([x0, y0, x1 - x0, y1 - y0]);
+        }
+    }
+    crate::gpu_grid::coalesce_rects(out, MAX_VISIBLE_RECTS);
+}
+
+#[cfg(test)]
+fn visible_px(rects: &[[f32; 4]], buffer: (i32, i32), pad: (i32, i32)) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    visible_px_into(rects, buffer, pad, &mut out);
     out
 }
 
-/// Pairwise intersections of two rectangle lists (`[x, y, w, h]`).
-fn intersect_rects(a: &[[i32; 4]], b: &[[i32; 4]]) -> Vec<[i32; 4]> {
-    let mut out = Vec::new();
+/// Pairwise intersections of two rectangle lists (`[x, y, w, h]`), reusing `out`.
+fn intersect_rects_into(a: &[[i32; 4]], b: &[[i32; 4]], out: &mut Vec<[i32; 4]>) {
+    out.clear();
     for p in a {
         for q in b {
             let (x0, y0) = (p[0].max(q[0]), p[1].max(q[1]));
@@ -921,11 +1119,77 @@ fn intersect_rects(a: &[[i32; 4]], b: &[[i32; 4]]) -> Vec<[i32; 4]> {
             }
         }
     }
+}
+
+#[cfg(test)]
+fn intersect_rects(a: &[[i32; 4]], b: &[[i32; 4]]) -> Vec<[i32; 4]> {
+    let mut out = Vec::new();
+    intersect_rects_into(a, b, &mut out);
     out
 }
 
+/// Restrict `rects` (active iff `has_rects`; otherwise whole surface) to
+/// `visible` (`None` = whole surface) in place, reusing `tmp` without allocating.
+fn restrict_into(
+    has_rects: bool,
+    rects: &mut Vec<[i32; 4]>,
+    visible: Option<&[[i32; 4]]>,
+    tmp: &mut Vec<[i32; 4]>,
+) -> bool {
+    match (has_rects, visible) {
+        (has, None) => has,
+        (false, Some(v)) => {
+            rects.clear();
+            rects.extend_from_slice(v);
+            true
+        }
+        (true, Some(v)) => {
+            intersect_rects_into(rects, v, tmp);
+            std::mem::swap(rects, tmp);
+            true
+        }
+    }
+}
+
+/// Intersecting up to 8 damage rectangles with up to 8 visible rectangles can
+/// emit up to 64 fragments. Coalesce back to `max_rects` so a frame never fans
+/// out into dozens of scissored draw calls; if the visible region itself has
+/// `<= max_rects` rectangles and smaller pixel area, prefer it.
+fn cap_clip_rects(clip_buf: &mut Vec<[i32; 4]>, shown: Option<&[[i32; 4]]>, max_rects: usize) {
+    if clip_buf.len() <= max_rects {
+        return;
+    }
+    crate::gpu_grid::coalesce_rects(clip_buf, max_rects);
+    if let Some(vis) = shown {
+        if vis.len() <= max_rects {
+            let clip_area: i64 = clip_buf.iter().copied().map(crate::gpu_grid::rect_area).sum();
+            let vis_area: i64 = vis.iter().copied().map(crate::gpu_grid::rect_area).sum();
+            if vis_area < clip_area {
+                clip_buf.clear();
+                clip_buf.extend_from_slice(vis);
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_heap() {
+    extern "C" {
+        fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused
+    // heap pages after initial shader/pipeline/atlas warm-up.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_heap() {}
+
 /// Rectangles (`None` = the whole surface) limited to the visible region
 /// (`None` = all of it shows).
+#[cfg(test)]
 fn restrict(rects: Option<Vec<[i32; 4]>>, visible: Option<&[[i32; 4]]>) -> Option<Vec<[i32; 4]>> {
     match (rects, visible) {
         (rects, None) => rects,
@@ -1062,6 +1326,19 @@ mod cull_tests {
         assert!(cull.observe(None), "the plugin went away: everything shows");
         let mut late = Cull::default();
         assert!(!late.observe(Some(9)));
+    }
+
+    #[test]
+    fn clip_rect_intersection_is_capped_at_max_scissor_draws() {
+        // 8 horizontal damage stripes x 8 vertical visible strips = 64 fragments.
+        let mut damage: Vec<[i32; 4]> = (0..8).map(|i| [0, i * 100, 1000, 10]).collect();
+        let shown: Vec<[i32; 4]> = (0..8).map(|i| [i * 100, 0, 10, 1000]).collect();
+        let mut tmp = Vec::new();
+        let has_clip = restrict_into(true, &mut damage, Some(&shown), &mut tmp);
+        assert!(has_clip);
+        assert_eq!(damage.len(), 64);
+        cap_clip_rects(&mut damage, Some(&shown), 8);
+        assert!(damage.len() <= 8, "capped at 8 draws, got {}", damage.len());
     }
 }
 

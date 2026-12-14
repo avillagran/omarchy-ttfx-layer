@@ -9,15 +9,176 @@ use std::sync::{Arc, Mutex};
 const MAX_CELLS: usize = 1_000_000;
 const MAX_POOL_OFFSET: usize = 0x00ff_ff00;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
 pub struct DirectCell {
-    pub x: usize,
-    pub y: usize,
+    pub x: u16,
+    pub y: u16,
     pub ch: char,
     pub color: (u8, u8, u8),
-    pub background: Option<(u8, u8, u8)>,
-    /// Assembly style bits (reverse is already resolved into the two colors).
-    pub attrs: u64,
+    /// Bits 0..=6 hold assembly style bits (reverse is already resolved into
+    /// the two colors); bit 7 (`FLAG_BG`) indicates a background RGB is stored.
+    flags: u8,
+    /// `[r, g, b]` when `FLAG_BG` is set, `[depth_lo, depth_hi, 0]` when
+    /// `AUX_DEPTH` is set (Event Horizon GPU depth), else `[0; 3]`.
+    bg_or_depth: [u8; 3],
+    /// Bit 0 (`AUX_DEPTH`) indicates a 16-bit view depth in `bg_or_depth[0..2]`.
+    aux: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<DirectCell>() == 16);
+const _: () = assert!(std::mem::size_of::<Option<DirectCell>>() == 16);
+
+impl DirectCell {
+    const STYLE_MASK: u8 = 0x7f;
+    const FLAG_BG: u8 = 0x80;
+    const AUX_DEPTH: u8 = 0x01;
+    const ATTR_DEPTH: u64 = 1 << 48;
+    const ATTR_DEPTH_SHIFT: u32 = 32;
+
+    #[inline]
+    pub const fn new(
+        x: usize,
+        y: usize,
+        ch: char,
+        color: (u8, u8, u8),
+        background: Option<(u8, u8, u8)>,
+        attrs: u64,
+    ) -> Self {
+        let x = if x > u16::MAX as usize { u16::MAX } else { x as u16 };
+        let y = if y > u16::MAX as usize { u16::MAX } else { y as u16 };
+        let style = (attrs as u8) & Self::STYLE_MASK;
+        match background {
+            Some((r, g, b)) => Self {
+                x,
+                y,
+                ch,
+                color,
+                flags: style | Self::FLAG_BG,
+                bg_or_depth: [r, g, b],
+                aux: 0,
+            },
+            None if attrs & Self::ATTR_DEPTH != 0 => {
+                let code = ((attrs >> Self::ATTR_DEPTH_SHIFT) & 0xffff) as u16;
+                let [lo, hi] = code.to_le_bytes();
+                Self {
+                    x,
+                    y,
+                    ch,
+                    color,
+                    flags: style,
+                    bg_or_depth: [lo, hi, 0],
+                    aux: Self::AUX_DEPTH,
+                }
+            }
+            None => Self {
+                x,
+                y,
+                ch,
+                color,
+                flags: style,
+                bg_or_depth: [0, 0, 0],
+                aux: 0,
+            },
+        }
+    }
+
+    /// Fast constructor for raster/scene cells without background or depth.
+    #[inline]
+    pub const fn styled(x: usize, y: usize, ch: char, color: (u8, u8, u8), style: u8) -> Self {
+        let x = if x > u16::MAX as usize { u16::MAX } else { x as u16 };
+        let y = if y > u16::MAX as usize { u16::MAX } else { y as u16 };
+        Self {
+            x,
+            y,
+            ch,
+            color,
+            flags: style & Self::STYLE_MASK,
+            bg_or_depth: [0, 0, 0],
+            aux: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn x_usize(&self) -> usize {
+        self.x as usize
+    }
+
+    #[inline]
+    pub const fn y_usize(&self) -> usize {
+        self.y as usize
+    }
+
+    #[inline]
+    pub const fn background(&self) -> Option<(u8, u8, u8)> {
+        if self.flags & Self::FLAG_BG != 0 {
+            Some((self.bg_or_depth[0], self.bg_or_depth[1], self.bg_or_depth[2]))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn set_background(&mut self, background: Option<(u8, u8, u8)>) {
+        match background {
+            Some((r, g, b)) => {
+                self.flags |= Self::FLAG_BG;
+                self.bg_or_depth = [r, g, b];
+                self.aux = 0;
+            }
+            None => {
+                if self.flags & Self::FLAG_BG != 0 {
+                    self.flags &= !Self::FLAG_BG;
+                    self.bg_or_depth = [0, 0, 0];
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub const fn attrs(&self) -> u64 {
+        let style = (self.flags & Self::STYLE_MASK) as u64;
+        if self.aux & Self::AUX_DEPTH != 0 {
+            let code = u16::from_le_bytes([self.bg_or_depth[0], self.bg_or_depth[1]]) as u64;
+            style | Self::ATTR_DEPTH | (code << Self::ATTR_DEPTH_SHIFT)
+        } else {
+            style
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub fn set_attrs(&mut self, attrs: u64) {
+        self.flags = (self.flags & Self::FLAG_BG) | (attrs as u8 & Self::STYLE_MASK);
+        if (self.flags & Self::FLAG_BG) == 0 && (attrs & Self::ATTR_DEPTH) != 0 {
+            let code = ((attrs >> Self::ATTR_DEPTH_SHIFT) & 0xffff) as u16;
+            let [lo, hi] = code.to_le_bytes();
+            self.bg_or_depth = [lo, hi, 0];
+            self.aux = Self::AUX_DEPTH;
+        } else {
+            if (self.flags & Self::FLAG_BG) == 0 {
+                self.bg_or_depth = [0, 0, 0];
+            }
+            self.aux = 0;
+        }
+    }
+
+    /// Two non-overlapping 64-bit words covering every bit of the cell
+    /// (`x`, `y`, `ch`, `color`, `background`, `has_bg`, `attrs`/depth).
+    #[inline]
+    pub const fn fingerprint_words(&self) -> (u64, u64) {
+        let w0 = (self.x as u64) | ((self.y as u64) << 16) | ((self.ch as u32 as u64) << 32);
+        let (r, g, b) = self.color;
+        let w1 = (r as u64)
+            | ((g as u64) << 8)
+            | ((b as u64) << 16)
+            | ((self.flags as u64) << 24)
+            | ((self.bg_or_depth[0] as u64) << 32)
+            | ((self.bg_or_depth[1] as u64) << 40)
+            | ((self.bg_or_depth[2] as u64) << 48)
+            | ((self.aux as u64) << 56);
+        (w0, w1)
+    }
 }
 
 /// Decode inside the emit callback only. Never keep a borrowed pool/grid slice.
@@ -82,7 +243,7 @@ pub unsafe fn decode_frame_with(
     let width = usize::try_from(cols).map_err(|_| "columns overflow")?;
     let height = usize::try_from(rows).map_err(|_| "rows overflow")?;
     let count = width.checked_mul(height).ok_or("grid size overflow")?;
-    if count == 0 || count > MAX_CELLS {
+    if count == 0 || count > MAX_CELLS || width > u16::MAX as usize || height > u16::MAX as usize {
         return Err("grid size outside supported range");
     }
     if grid.is_null() || pool.is_null() {
@@ -118,14 +279,14 @@ pub unsafe fn decode_frame_with(
             decoded
         };
         if let Some((ch, color, background, attrs)) = decoded {
-            cells.push(DirectCell {
-                x: index % width,
-                y: height - 1 - index / width,
+            cells.push(DirectCell::new(
+                index % width,
+                height - 1 - index / width,
                 ch,
                 color,
                 background,
                 attrs,
-            });
+            ));
         }
     }
     Ok(())
@@ -328,8 +489,8 @@ fn emit_frame_inner(
         memo.use_transform(map);
         for cell in &mut sink.decoded {
             cell.color = memo.map(map, cell.color);
-            if let Some(background) = cell.background {
-                cell.background = Some(memo.map(map, background));
+            if let Some(background) = cell.background() {
+                cell.set_background(Some(memo.map(map, background)));
             }
         }
     }

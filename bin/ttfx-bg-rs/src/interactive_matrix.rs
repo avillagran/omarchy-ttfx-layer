@@ -17,15 +17,15 @@ impl PointerState {
     pub(crate) fn sample(&self) -> Option<(f32, f32)> { *self.0.lock().unwrap() }
 }
 // A single bounded IPC read per sample, without spawning hyprctl processes.
-fn query_hypr(socket: &std::path::Path, command: &str) -> anyhow::Result<serde_json::Value> {
+fn query_hypr_into(socket: &std::path::Path, command: &str, bytes: &mut Vec<u8>) -> anyhow::Result<serde_json::Value> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_millis(20)))?;
     stream.set_write_timeout(Some(Duration::from_millis(20)))?;
     stream.write_all(command.as_bytes())?;
-    let mut bytes=Vec::new();
-    stream.take(65536).read_to_end(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    bytes.clear();
+    stream.take(65536).read_to_end(bytes)?;
+    Ok(serde_json::from_slice(bytes)?)
 }
 #[derive(Clone, Copy)]
 struct OutputRect { x:f64, y:f64, width:f64, height:f64 }
@@ -48,32 +48,59 @@ pub fn track_global(pointer:Arc<PointerState>, stop:Arc<AtomicBool>, output:Opti
     let socket=std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR")?)
         .join("hypr").join(std::env::var("HYPRLAND_INSTANCE_SIGNATURE")?).join(".socket.sock");
     let output=output.map(str::to_owned);
-    let read_rect=|socket:&std::path::Path| -> anyhow::Result<OutputRect> {
-        let monitors=query_hypr(socket,"j/monitors")?;
+    let mut bytes = Vec::with_capacity(1024);
+    let read_rect=|socket:&std::path::Path, bytes: &mut Vec<u8>| -> anyhow::Result<OutputRect> {
+        let monitors=query_hypr_into(socket,"j/monitors", bytes)?;
         monitors.as_array().and_then(|ms|ms.iter().find(|m|output.as_ref().is_none_or(|o|m["name"]==*o)))
             .and_then(OutputRect::from_monitor).ok_or_else(||anyhow::anyhow!("interactive Matrix output geometry unavailable"))
     };
-    let mut rect=read_rect(&socket)?;
+    let mut rect=read_rect(&socket, &mut bytes)?;
+    let cull_monitor = crate::occlusion::current_monitor();
     Ok(std::thread::Builder::new().name("matrix-pointer".into()).spawn(move|| {
-        eprintln!("interactive background: global Hyprland pointer active; click-through, 30 Hz");
+        crate::occlusion::set_current(cull_monitor);
+        eprintln!("interactive background: global Hyprland pointer active; click-through, adaptive 4-30 Hz");
         let mut geometry_at=Instant::now();
+        let mut last_pos: Option<(f64, f64)> = None;
+        let mut last_moved = Instant::now();
         while !stop.load(Ordering::Acquire) {
+            if crate::occlusion::hidden() {
+                pointer.leave();
+                crate::occlusion::wait_while_hidden(&stop);
+                if stop.load(Ordering::Acquire) { break; }
+            }
             let begin=Instant::now();
-            if geometry_at.elapsed()>=Duration::from_secs(2) {
-                if let Ok(monitors)=query_hypr(&socket,"j/monitors") {
+            if geometry_at.elapsed()>=Duration::from_secs(15) {
+                if let Ok(monitors)=query_hypr_into(&socket,"j/monitors", &mut bytes) {
                     if let Some(next)=monitors.as_array().and_then(|ms|ms.iter().find(|m|output.as_ref().is_none_or(|o|m["name"]==*o))).and_then(OutputRect::from_monitor) { rect=next; }
                 }
                 geometry_at=Instant::now();
             }
-            match query_hypr(&socket,"j/cursorpos") {
-                Ok(p)=>match (p["x"].as_f64(),p["y"].as_f64()) { (Some(x),Some(y))=>if follow_outside { pointer.update((x-rect.x)/rect.width,(y-rect.y)/rect.height,1,1); } else { rect.feed(&pointer,x,y); }, _=>pointer.leave() },
-                Err(_)=>pointer.leave(),
+            match query_hypr_into(&socket,"j/cursorpos", &mut bytes) {
+                Ok(p)=>match (p["x"].as_f64(),p["y"].as_f64()) {
+                    (Some(x),Some(y))=> {
+                        if last_pos != Some((x, y)) {
+                            last_pos = Some((x, y));
+                            last_moved = begin;
+                        }
+                        if follow_outside { pointer.update((x-rect.x)/rect.width,(y-rect.y)/rect.height,1,1); } else { rect.feed(&pointer,x,y); }
+                    }
+                    _=> { last_pos = None; pointer.leave(); }
+                },
+                Err(_)=> { last_pos = None; pointer.leave(); }
             }
+            let over = crate::occlusion::current_cursor_over_window(pointer.sample());
+            let resting = last_moved.elapsed() >= crate::fps_governor::REST_AFTER;
+            let hz = if over || resting || crate::occlusion::current_covered() {
+                4.0
+            } else {
+                crate::max_fps().map_or(30.0, |fps| fps.clamp(1.0, 30.0))
+            };
             // No faster than the scene draws: a sample between frames is never seen.
-            let period=crate::max_fps().map_or(Duration::from_millis(33),|fps|Duration::from_secs_f64(1./fps.clamp(1.,30.)));
+            let period=Duration::from_secs_f64(1./hz);
             if let Some(rest)=period.checked_sub(begin.elapsed()) { std::thread::sleep(rest); }
         }
         pointer.leave();
+        crate::occlusion::set_current(None);
     })?)
 }
 #[derive(Clone, Copy, Default)]
@@ -162,7 +189,7 @@ impl Rain {
                 let y=y as usize; let i=y*self.cols+x;
                 if rng.gen::<f32>() < 0.025 { self.glyphs[i]=self.chars[rng.gen_range(0..self.chars.len())]; }
                 let color=strip_color(t,drop.trail,drop.birth_light.unwrap_or(0.),self.heat[i]);
-                cells.push(DirectCell { x,y,ch:self.glyphs[i],color,background:None,attrs:0 });
+                cells.push(DirectCell::styled(x, y, self.glyphs[i], color, 0));
             }
         }
         for spark in &mut self.sparks {
@@ -173,7 +200,7 @@ impl Rain {
                 if y>=0 && y<self.rows as i32 {
                     let y=y as usize; let i=y*self.cols+spark.x;
                     let color=strip_color(t,spark.trail,spark.birth_light.unwrap_or(0.),self.heat[i]);
-                    cells.push(DirectCell { x:spark.x,y,ch:self.glyphs[i],color,background:None,attrs:0 });
+                    cells.push(DirectCell::styled(spark.x, y, self.glyphs[i], color, 0));
                 }
             }
         }
@@ -195,15 +222,24 @@ pub fn run(cols:usize, rows:usize, aspect:f32, pointer:Arc<PointerState>, snapsh
     let mut rng=rand::rngs::StdRng::from_entropy(); let mut rain=Rain::new(cols,rows,aspect,&mut rng);
     rain.reactive_speed=reactive_motion();
     let mut cells=Vec::with_capacity(cols*28+384); let mut last=Instant::now();
+    let mut rest = crate::fps_governor::Rest::new();
     while !stop.load(Ordering::Acquire) {
+        if crate::occlusion::hidden() {
+            crate::occlusion::wait_while_hidden(&stop);
+            if stop.load(Ordering::Acquire) { break; }
+            last = Instant::now();
+        }
         let begin=Instant::now(); let dt=(begin-last).as_secs_f32(); last=begin;
         crate::fps_governor::note_tick();
         let target=Sound::sample(&sound);drive.follow(target,dt);
         if !sound_seen && (target.bass>0.03 || target.treble>0.03) {eprintln!("interactive Matrix: spectral audio received (bass density / treble birth color)");sound_seen=true;}
-        rain.step(dt,pointer.sample(),drive,&mut rng,&mut cells);
+        let point = pointer.sample();
+        rain.step(dt,point,drive,&mut rng,&mut cells);
         { let mut slot=snapshot.lock().unwrap(); if stop.load(Ordering::Acquire) { break; }
           std::mem::swap(&mut *slot,&mut cells); generation.fetch_add(1,Ordering::Release); wakeup.notify()?; }
-        let period=Duration::from_secs_f64(1./crate::max_fps().unwrap_or(60.).clamp(1.,240.));
+        let cap=crate::max_fps().unwrap_or(60.).clamp(1.,240.);
+        let over=crate::occlusion::current_cursor_over_window(point);
+        let period=Duration::from_secs_f64(1./rest.ceiling(begin,point,target.bass,target.treble,crate::occlusion::current_covered(),over,cap));
         if let Some(rest)=period.checked_sub(begin.elapsed()) { std::thread::sleep(rest); }
     }
     Ok(())
@@ -253,7 +289,7 @@ mod tests {
         for _ in 0..10 {rain.step(0.05,None,Sound::default(),&mut rng,&mut cells);}
         assert_eq!(rain.drops[0].birth_light,Some(1.));assert_eq!(rain.drops[1].birth_light,Some(0.));assert_eq!(rain.sparks[0].birth_light,Some(1.));
         let head=rain.drops[0].head.floor() as usize;
-        assert_eq!(cells.iter().find(|c|c.x==0&&c.y==head).unwrap().color,bright);
+        assert_eq!(cells.iter().find(|c|c.x_usize()==0&&c.y_usize()==head).unwrap().color,bright);
     }
     #[test]
     fn bass_adds_global_streams_proportionally_without_changing_fall_speed() {
@@ -278,7 +314,7 @@ mod tests {
             a.step(1./30.,None,Sound::default(),&mut a_rng,&mut ac);
             b.step(1./30.,Some((0.5,0.5)),Sound::default(),&mut b_rng,&mut bc);
             if frame>=90 {
-                let count=|cells:&[DirectCell]|cells.iter().filter(|c|(68..92).contains(&c.x)).map(|c|(c.x,c.y)).collect::<HashSet<_>>().len();
+                let count=|cells:&[DirectCell]|cells.iter().filter(|c|(68..92).contains(&c.x_usize())).map(|c|(c.x,c.y)).collect::<HashSet<_>>().len();
                 baseline+=count(&ac); reactive+=count(&bc);
             }
         }

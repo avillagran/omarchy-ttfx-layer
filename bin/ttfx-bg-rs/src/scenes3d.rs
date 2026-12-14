@@ -78,8 +78,14 @@ fn scale(c: Color, k: f32) -> Color {
         (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
 }
+#[inline]
 fn mix(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0., 1.);
+    if t <= 0. {
+        return a;
+    }
+    if t >= 1. {
+        return b;
+    }
     (
         (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t) as i32 as u8,
         (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t) as i32 as u8,
@@ -385,6 +391,11 @@ impl Canvas<'_> {
         // each side of the span leaves the exact test to decide.
         let (b0, b1) = ((q.y - s.y) * inv, (s.y - p.y) * inv);
         let b2 = -b0 - b1;
+        // Precompute the 3 edge reciprocals once per triangle instead of
+        // dividing 3 times per scanline.
+        let inv_b0 = if b0.abs() >= 1e-12 { 1. / b0 } else { 0. };
+        let inv_b1 = if b1.abs() >= 1e-12 { 1. / b1 } else { 0. };
+        let inv_b2 = if b2.abs() >= 1e-12 { 1. / b2 } else { 0. };
         // 1/depth and the three attributes, blended by three weights.
         let attrs = |v: &Vx| [v.w, v.a[0], v.a[1], v.a[2]];
         let (ap, aq, as_) = (attrs(&p), attrs(&q), attrs(&s));
@@ -396,26 +407,29 @@ impl Canvas<'_> {
             let a1 = (s.x * (p.y - py) - (s.y - py) * p.x) * inv;
             let a2 = 1. - a0 - a1;
             let (mut lo, mut hi) = (x0 as f32 + 0.5, x1 as f32 + 0.5);
-            for (a, b) in [(a0, b0), (a1, b1), (a2, b2)] {
-                if b.abs() < 1e-12 {
+            for (a, inv_b) in [(a0, inv_b0), (a1, inv_b1), (a2, inv_b2)] {
+                if inv_b == 0. {
                     if a < -1e-4 {
                         hi = f32::MIN;
                     }
-                } else if b > 0. {
-                    lo = lo.max((-1e-4 - a) / b);
+                } else if inv_b > 0. {
+                    lo = lo.max((-1e-4 - a) * inv_b);
                 } else {
-                    hi = hi.min((-1e-4 - a) / b);
+                    hi = hi.min((-1e-4 - a) * inv_b);
                 }
             }
             if !(lo <= hi) {
                 continue;
             }
-            let xa = (flo(lo - 0.5) as i64 - 1).max(x0 as i64) as usize;
-            let xb = (cei(hi - 0.5) as i64 + 1).min(x1 as i64);
+            // Tighten span slack to at most 1 cell each side while keeping the
+            // exact per-cell edge test below authoritative (bit-exact).
+            let xa = (flo(lo - 0.501) as i64).max(x0 as i64) as usize;
+            let xb = (cei(hi - 0.499) as i64).min(x1 as i64);
             if xb < xa as i64 {
                 continue;
             }
             let base = blend(a0, a1, a2);
+            let row_off = self.r.row_offset(y);
             for x in xa..=xb as usize {
                 let px = x as f32 + 0.5;
                 let (w0, w1) = (a0 + b0 * px, a1 + b1 * px);
@@ -426,14 +440,17 @@ impl Canvas<'_> {
                 if w <= 0. {
                     continue;
                 }
-                let z = 1. / w;
-                if self.r.hidden(x, y, z) {
+                let idx = row_off + x;
+                // Skip the 1/w float division on clearly depth-rejected cells
+                // while keeping the exact z < depth[idx] check authoritative.
+                if w * self.r.depth_at(idx) <= 0.999999 {
                     continue;
                 }
-                let at = [base[1] + slope[1] * px, base[2] + slope[2] * px, base[3] + slope[3] * px];
-                if let Some((ch, c)) = paint(at, z) {
-                    self.r.dot(x as i32, y as i32, z, ch, c);
-                }
+                let z = 1. / w;
+                self.r.dot_if_visible(idx, z, || {
+                    let at = [base[1] + slope[1] * px, base[2] + slope[2] * px, base[3] + slope[3] * px];
+                    paint(at, z)
+                });
             }
         }
     }
@@ -1817,6 +1834,32 @@ struct Fish {
     kind: usize,
 }
 /// The shoals: silver fish, a few large golden ones and glowing lanternfish.
+/// Precomputed `(-depth * 0.065).exp()` LUT (256 entries covering `0..64` at 0.25 step, linearly interpolated).
+fn abyss_fog(depth: f32) -> f32 {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| std::array::from_fn(|i| (-(i as f32 * 0.25) * 0.065).exp()));
+    if depth <= 0. {
+        return 1.;
+    }
+    let idx = depth * 4.;
+    if idx >= 255. {
+        return (-depth * 0.065).exp();
+    }
+    let i = idx as usize;
+    let f = idx - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
+}
+
+#[derive(Default)]
+struct AbyssScratch {
+    row_prev: Vec<Option<Vx>>,
+    row: Vec<Option<Vx>>,
+    row_prev_idx: Vec<u32>,
+    row_idx: Vec<u32>,
+    columns: Vec<f32>,
+    shafts: Shafts,
+}
+
 /// Each is (how many, how wide, how high, how deep the shoal spreads, top speed).
 const SHOALS: [(usize, V, f32); 3] = [(150, [2.8, 1., 2.], 4.5), (22, [3.8, 1.3, 3.2], 3.), (60, [2.2, 1.5, 2.2], 3.6)];
 pub(crate) struct Abyss {
@@ -1831,6 +1874,7 @@ pub(crate) struct Abyss {
     school: Vec<Fish>,
     lamp: Cell<Option<V>>,
     heights: Cell<Lattice>,
+    scratch: std::cell::RefCell<AbyssScratch>,
     cursor: Option<(f32, f32)>,
     last_gaze: (f32, f32),
     pulse: Pulse,
@@ -1882,7 +1926,7 @@ impl Abyss {
             .flat_map(|(kind, &(n, _, _))| (0..n).map(move |_| kind))
             .map(|kind| Fish { p: box_point(&mut rng), v: [0., 0., 0.], phase: rng.next() * TAU, kind })
             .collect();
-        Self { time: 0., z, cam_y, plankton, snow, waves: vec![], plume: vec![], manta: rng.next() * TAU, school, lamp: Cell::new(None), heights: Cell::default(), cursor: None, last_gaze: (0., 0.), pulse: Pulse::default(), rng }
+        Self { time: 0., z, cam_y, plankton, snow, waves: vec![], plume: vec![], manta: rng.next() * TAU, school, lamp: Cell::new(None), heights: Cell::default(), scratch: Default::default(), cursor: None, last_gaze: (0., 0.), pulse: Pulse::default(), rng }
     }
     fn eye(&self) -> V {
         [(self.time * 0.05).sin() * 4., self.cam_y, self.z]
@@ -2046,12 +2090,31 @@ impl Abyss {
             .sum()
     }
     fn draw(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(
+            cv,
+            sound,
+            gaze,
+            crate::gpu_scene::gpu_active(crate::gpu_scene::SceneKind::Abyss),
+        );
+    }
+    #[cfg(test)]
+    fn draw_reference(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(cv, sound, gaze, false);
+    }
+    #[cfg(test)]
+    fn draw_gpu(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(cv, sound, gaze, true);
+    }
+    fn draw_with(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32), gpu: bool) {
         let cursor = self.cursor.map(|_| gaze);
         let eye = self.eye();
         let t = self.time;
         let target = [eye[0] + (t * 0.07).sin() * 2. + gaze.0 * 1.2, self.cam_y - 1.3 - gaze.1 * 0.6, self.z + 7.];
         cv.cam = Cam::look(eye, target, 1.1, cv.cols, cv.rows, cv.cam.aspect);
         let cam = cv.cam;
+        if gpu {
+            cv.r.export_depth_with_scale(crate::gpu_scene::DEPTH_SCALE_ABYSS);
+        }
         // Where the lamp meets the floor: march the cursor's ray.
         let lamp = cursor.and_then(|(gx, gy)| {
             let d = cam.ray((gx + 1.) * 0.5 * cv.cols as f32, (gy + 1.) * 0.5 * cv.rows as f32);
@@ -2067,7 +2130,7 @@ impl Abyss {
         });
         self.lamp.set(lamp);
         let fog_col: Color = (3, 20, 38);
-        let fog = |depth: f32| (-depth * 0.065).exp();
+        let fog = abyss_fog;
         let sun = norm([0.5, 0.8, 0.25]);
         let caustic_gain = 0.75 + sound.treble * 0.6;
         let light_with = |p: V, n: V, ca: f32| -> (f32, f32, f32) {
@@ -2086,22 +2149,17 @@ impl Abyss {
         let x_lo = ((eye[0] - 22.) / step).floor() as i32;
         let z_lo = ((self.z - 0.5) / step).floor() as i32;
         let (nx, nz) = (74usize, 58usize);
-        let mut row_prev: Vec<Option<Vx>> = Vec::with_capacity(nx);
-        let mut row: Vec<Option<Vx>> = Vec::with_capacity(nx);
+        let mut scratch = self.scratch.borrow_mut();
+        let AbyssScratch { row_prev, row, row_prev_idx, row_idx, columns, shafts } = &mut *scratch;
         let sand: Color = (196, 170, 120);
-        let mut paint = |a: [f32; 3], depth: f32| {
-            let f = fog(depth);
-            let base = mix(mix(sand, (255, 215, 160), a[1].min(1.)), (90, 230, 255), a[2].min(1.));
-            let l = a[0];
-            Some((block(l * f), mix(fog_col, scale(base, 0.3 + l * 0.75), f)))
-        };
         // Heights once per vertex, with a one-vertex border for the normals.
         // The lattice is fixed in the world, so a frame reuses what the last
         // one computed and works out only the rows and columns it uncovers.
         let w = nx + 2;
         let mut cache = self.heights.take();
         let heights = cache.refresh(x_lo - 1, z_lo - 1, w, nz + 2, |i, j| floor_h(i as f32 * step, j as f32 * step));
-        let columns: Vec<f32> = (0..nx).map(|i| caustic_column((x_lo + i as i32) as f32 * step, t)).collect();
+        columns.clear();
+        columns.extend((0..nx).map(|i| caustic_column((x_lo + i as i32) as f32 * step, t)));
         // Far off, the lattice is finer than the cells it lands on: from the
         // first row closer than `GAP` cells to the one before, every other
         // row and column is enough. On a 2015 MacBook Pro at 60 fps this
@@ -2127,40 +2185,113 @@ impl Abyss {
                 last = here;
             }
         }
-        for j in 0..nz {
-            let far = j >= far_from;
-            if far && j % 2 == 1 {
-                continue;
-            }
-            let stride = if far { 2 } else { 1 };
-            let z = (z_lo + j as i32) as f32 * step;
-            let wave = caustic_row(z, t);
-            row.clear();
-            for i in 0..nx {
-                if i % stride != 0 {
-                    row.push(None);
+        let mut gpu_verts: Vec<crate::gpu_scene::SceneVert> = Vec::new();
+        let mut gpu_indices: Vec<u32> = Vec::new();
+        let mut gpu_rock_texels: Vec<f32> = Vec::new();
+        let sand_index_count: u32;
+        if gpu {
+            gpu_verts.reserve(nx * nz + 64);
+            gpu_indices.reserve((nx - 1) * (nz - 1) * 6 + 96);
+            row_prev_idx.clear();
+            row_prev_idx.resize(nx, u32::MAX);
+            row_idx.clear();
+            row_idx.resize(nx, u32::MAX);
+            for j in 0..nz {
+                let far = j >= far_from;
+                if far && j % 2 == 1 {
                     continue;
                 }
-                let x = (x_lo + i as i32) as f32 * step;
-                let at = |di: usize, dj: usize| heights[(j + dj) * w + i + di];
-                let h = at(1, 1);
-                // Relief exaggerated for the light, so dunes read at a glance.
-                let n = norm([(at(0, 1) - at(2, 1)) * 1.1, 0.6, (at(1, 0) - at(1, 2)) * 1.1]);
-                let p = [x, h, z];
-                let (l, lk, bio) = light_with(p, n, caustic_with(x, z, t, wave, columns[i]));
-                row.push(cv.vx(p, [l, lk, bio]));
-            }
-            if j > 0 {
-                let mut i = 0;
-                while i + stride < nx {
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (row_prev[i], row_prev[i + stride], row[i], row[i + stride]) {
-                        cv.tri(a, b, c, &mut paint);
-                        cv.tri(b, d, c, &mut paint);
+                let stride = if far { 2 } else { 1 };
+                let z = (z_lo + j as i32) as f32 * step;
+                let wave = caustic_row(z, t);
+                row_idx.clear();
+                for i in 0..nx {
+                    if i % stride != 0 {
+                        row_idx.push(u32::MAX);
+                        continue;
                     }
-                    i += stride;
+                    let x = (x_lo + i as i32) as f32 * step;
+                    let at = |di: usize, dj: usize| heights[(j + dj) * w + i + di];
+                    let h = at(1, 1);
+                    let n = norm([(at(0, 1) - at(2, 1)) * 1.1, 0.6, (at(1, 0) - at(1, 2)) * 1.1]);
+                    let p = [x, h, z];
+                    let (l, lk, bio) = light_with(p, n, caustic_with(x, z, t, wave, columns[i]));
+                    if let Some(vx) = cv.vx(p, [l, lk, bio]) {
+                        let idx = gpu_verts.len() as u32;
+                        gpu_verts.push(crate::gpu_scene::SceneVert {
+                            x: vx.x,
+                            y: vx.y,
+                            w: vx.w,
+                            a0: vx.a[0],
+                            a1: vx.a[1],
+                            a2: vx.a[2],
+                            tag: 0,
+                        });
+                        row_idx.push(idx);
+                    } else {
+                        row_idx.push(u32::MAX);
+                    }
                 }
+                if j > 0 {
+                    let mut i = 0;
+                    while i + stride < nx {
+                        let (a, b, c, d) = (row_prev_idx[i], row_prev_idx[i + stride], row_idx[i], row_idx[i + stride]);
+                        if a != u32::MAX && b != u32::MAX && c != u32::MAX && d != u32::MAX {
+                            gpu_indices.extend_from_slice(&[a, b, c, b, d, c]);
+                        }
+                        i += stride;
+                    }
+                }
+                std::mem::swap(row_idx, row_prev_idx);
             }
-            std::mem::swap(&mut row, &mut row_prev);
+            sand_index_count = gpu_indices.len() as u32;
+        } else {
+            row_prev.clear();
+            row_prev.reserve(nx);
+            row.clear();
+            row.reserve(nx);
+            let mut paint = |a: [f32; 3], depth: f32| {
+                let f = fog(depth);
+                let base = mix(mix(sand, (255, 215, 160), a[1].min(1.)), (90, 230, 255), a[2].min(1.));
+                let l = a[0];
+                Some((block(l * f), mix(fog_col, scale(base, 0.3 + l * 0.75), f)))
+            };
+            for j in 0..nz {
+                let far = j >= far_from;
+                if far && j % 2 == 1 {
+                    continue;
+                }
+                let stride = if far { 2 } else { 1 };
+                let z = (z_lo + j as i32) as f32 * step;
+                let wave = caustic_row(z, t);
+                row.clear();
+                for i in 0..nx {
+                    if i % stride != 0 {
+                        row.push(None);
+                        continue;
+                    }
+                    let x = (x_lo + i as i32) as f32 * step;
+                    let at = |di: usize, dj: usize| heights[(j + dj) * w + i + di];
+                    let h = at(1, 1);
+                    // Relief exaggerated for the light, so dunes read at a glance.
+                    let n = norm([(at(0, 1) - at(2, 1)) * 1.1, 0.6, (at(1, 0) - at(1, 2)) * 1.1]);
+                    let p = [x, h, z];
+                    let (l, lk, bio) = light_with(p, n, caustic_with(x, z, t, wave, columns[i]));
+                    row.push(cv.vx(p, [l, lk, bio]));
+                }
+                if j > 0 {
+                    let mut i = 0;
+                    while i + stride < nx {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (row_prev[i], row_prev[i + stride], row[i], row[i + stride]) {
+                            cv.tri(a, b, c, &mut paint);
+                            cv.tri(b, d, c, &mut paint);
+                        }
+                        i += stride;
+                    }
+                }
+                std::mem::swap(row, row_prev);
+            }
+            sand_index_count = 0;
         }
         self.heights.set(cache);
         // Boulders, half sunk, on an 8-unit lattice.
@@ -2176,14 +2307,45 @@ impl Abyss {
                 let z = (tz as f32 + 0.2 + hash3(tx, tz.rem_euclid(per), 13) * 0.6) * tile;
                 let rad = 0.6 + id * 6.;
                 let c = [x, floor_h(x, z) + rad * 0.35, z];
-                cv.sphere(c, rad, &mut |hit, n, depth| {
-                    let (l, lk, bio) = light_at(hit, n);
-                    let moss = noise3(mul(hit, 1.7));
-                    let base = mix(mix((88, 92, 98), (70, 110, 80), moss), (255, 215, 160), lk.min(1.));
-                    let base = mix(base, (90, 230, 255), bio.min(1.));
-                    let f = fog(depth);
-                    Some((block(l * f), mix(fog_col, scale(base, 0.25 + l * 0.7), f)))
-                });
+                if gpu {
+                    let v = cam.view(c);
+                    if v[2] <= rad + NEAR {
+                        continue;
+                    }
+                    let Some((sx, sy, _)) = cam.screen(v) else {
+                        continue;
+                    };
+                    let off = ((v[0] * v[0] + v[1] * v[1]).sqrt() / v[2]).min(2.);
+                    let sr = rad / (v[2] - rad).max(NEAR) * cam.f * (1.1 + off * 0.5) + 1.;
+                    let x0 = (sx - sr * cam.aspect).max(0.) as usize;
+                    let x1 = ((sx + sr * cam.aspect).max(0.) as usize).min(cv.cols.saturating_sub(1));
+                    let y0 = (sy - sr).max(0.) as usize;
+                    let y1 = ((sy + sr).max(0.) as usize).min(cv.rows.saturating_sub(1));
+                    if sx + sr * cam.aspect < 0. || sy + sr < 0. || x0 > x1 || y0 > y1 {
+                        continue;
+                    }
+                    let rock_idx = (gpu_rock_texels.len() / 4) as u32;
+                    gpu_rock_texels.extend_from_slice(&[c[0], c[1], c[2], rad]);
+                    let w_quad = 1. / (v[2] - rad).max(NEAR);
+                    let (fx0, fx1, fy0, fy1) = (x0 as f32, (x1 + 1) as f32, y0 as f32, (y1 + 1) as f32);
+                    let base = gpu_verts.len() as u32;
+                    gpu_verts.extend_from_slice(&[
+                        crate::gpu_scene::SceneVert { x: fx0, y: fy0, w: w_quad, a0: 0., a1: 0., a2: 0., tag: rock_idx },
+                        crate::gpu_scene::SceneVert { x: fx1, y: fy0, w: w_quad, a0: 0., a1: 0., a2: 0., tag: rock_idx },
+                        crate::gpu_scene::SceneVert { x: fx0, y: fy1, w: w_quad, a0: 0., a1: 0., a2: 0., tag: rock_idx },
+                        crate::gpu_scene::SceneVert { x: fx1, y: fy1, w: w_quad, a0: 0., a1: 0., a2: 0., tag: rock_idx },
+                    ]);
+                    gpu_indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+                } else {
+                    cv.sphere(c, rad, &mut |hit, n, depth| {
+                        let (l, lk, bio) = light_at(hit, n);
+                        let moss = noise3(mul(hit, 1.7));
+                        let base = mix(mix((88, 92, 98), (70, 110, 80), moss), (255, 215, 160), lk.min(1.));
+                        let base = mix(base, (90, 230, 255), bio.min(1.));
+                        let f = fog(depth);
+                        Some((block(l * f), mix(fog_col, scale(base, 0.25 + l * 0.7), f)))
+                    });
+                }
             }
         }
         // Kelp on a 4-unit lattice, swaying more with the bass.
@@ -2320,17 +2482,131 @@ impl Abyss {
         // per column of it rather than once per cell.
         let top = (cv.rows as f32 * 0.7) as usize;
         let aspect = cam.aspect;
-        let shafts = Shafts::new(t * 0.08, gaze.0 * 0.4, (cv.cols as f32 / aspect + top as f32 * 0.55) * 0.22);
+        shafts.refresh(t * 0.08, gaze.0 * 0.4, (cv.cols as f32 / aspect + top as f32 * 0.55) * 0.22);
+        let tick = (t * 4.) as i32;
+        let treble_boost = 0.7 + sound.treble * 0.4;
+        let x_step = 0.22 / aspect;
+        if gpu {
+            let lamp_u = lamp.map_or([0.0, 0.0, 0.0, 0.0], |l| [l[0], l[1], l[2], 1.0]);
+            let mut waves_u = [[0.0f32; 4]; crate::gpu_scene::MAX_ABYSS_WAVES];
+            let wave_count = self.waves.len().min(crate::gpu_scene::MAX_ABYSS_WAVES);
+            for (dst, &(c, age)) in waves_u.iter_mut().zip(&self.waves[..wave_count]) {
+                *dst = [c[0], c[1], c[2], age];
+            }
+            let gaze_x_off = gaze.0 * 0.4;
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix_u32 = |v: u32| {
+                h ^= v as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix_u32(cv.cols as u32);
+            mix_u32(cv.rows as u32);
+            for v in [cam.pos, cam.fwd, cam.right, cam.up].iter().flatten() {
+                mix_u32(v.to_bits());
+            }
+            for v in [cam.f, cam.cx, cam.cy, cam.aspect, t, caustic_gain, treble_boost, gaze_x_off] {
+                mix_u32(v.to_bits());
+            }
+            for v in lamp_u {
+                mix_u32(v.to_bits());
+            }
+            mix_u32(wave_count as u32);
+            for wv in &waves_u[..wave_count] {
+                for v in wv {
+                    mix_u32(v.to_bits());
+                }
+            }
+            mix_u32(tick as u32);
+            mix_u32(shafts.base as u32);
+            mix_u32(shafts.columns.len() as u32);
+            mix_u32(gpu_verts.len() as u32);
+            mix_u32(gpu_indices.len() as u32);
+            mix_u32(sand_index_count);
+            mix_u32(gpu_rock_texels.len() as u32);
+            crate::gpu_scene::stage(crate::gpu_scene::GpuSceneFrame::Abyss(
+                crate::gpu_scene::AbyssGpuFrame {
+                    cols: cv.cols as u32,
+                    rows: cv.rows as u32,
+                    near: NEAR,
+                    depth_scale: crate::gpu_scene::DEPTH_SCALE_ABYSS,
+                    time: t,
+                    caustic_gain,
+                    cam_pos: cam.pos,
+                    cam_right: cam.right,
+                    cam_up: cam.up,
+                    cam_fwd: cam.fwd,
+                    cam: [cam.f, cam.cx, cam.cy, cam.aspect],
+                    lamp: lamp_u,
+                    wave_count: wave_count as u32,
+                    waves: waves_u,
+                    shaft_top: top as u32,
+                    shaft_tick: tick,
+                    shaft_base: shafts.base,
+                    shaft_x_step: x_step,
+                    shaft_gaze_x_off: gaze_x_off,
+                    shaft_treble_boost: treble_boost,
+                    shaft_columns: shafts.columns.clone(),
+                    verts: gpu_verts,
+                    indices: gpu_indices,
+                    sand_index_count,
+                    rock_texels: gpu_rock_texels,
+                    print: h.max(1),
+                },
+            ));
+            return;
+        }
+        let mask = cv.r.shared_mask();
+        let full = [(0, cv.cols)];
+        let inv_x_step = 1. / x_step;
+        let max_k = shafts.columns.len() - 2;
         for y in 0..top {
-            let fall = 1. - y as f32 / top as f32;
-            for x in 0..cv.cols {
-                let s = (x as f32 / aspect + y as f32 * 0.55) * 0.22 + gaze.0 * 0.4;
-                let n = shafts.at(s);
-                if n > 0.64 {
-                    let l = (n - 0.64) / 0.36 * fall * (0.7 + sound.treble * 0.4);
-                    // Dithered, so a shaft is a haze rather than a slab.
-                    if l > 0.08 && hash3(x as i32, y as i32, (t * 4.) as i32) < l * 1.6 {
-                        cv.r.dot(x as i32, y as i32, 9e3, if l > 0.4 { '\\' } else { '·' }, scale((70, 140, 170), 0.25 + l * 0.6));
+            let spans = mask.as_deref().map_or(full.as_slice(), |m| m.row_spans(y));
+            if spans.is_empty() {
+                continue;
+            }
+            let fall = (1. - y as f32 / top as f32) * treble_boost;
+            let y_off = y as f32 * 0.55 * 0.22 + gaze.0 * 0.4;
+            let row_off = cv.r.row_offset(y);
+            for &(x0, x1) in spans {
+                let mut x = x0;
+                while x < x1 {
+                    let s0 = x as f32 * x_step + y_off;
+                    let i = flo(s0);
+                    let raw_k = i as i32 - shafts.base;
+                    let k = (raw_k.max(0) as usize).min(max_k);
+                    let (a, b) = (shafts.columns[k], shafts.columns[k + 1]);
+                    // Because s3(t) in [0, 1], a + (b - a) * s3(t) <= max(a, b):
+                    // skip the entire dark shaft lattice column without touching
+                    // depth or hash3.
+                    if a <= 0.64 && b <= 0.64 {
+                        if raw_k >= max_k as i32 {
+                            break;
+                        }
+                        let mut next_x = flo((i + 1. - y_off) * inv_x_step).max(0.) as usize;
+                        while next_x > x + 1 && flo((next_x - 1) as f32 * x_step + y_off) > i {
+                            next_x -= 1;
+                        }
+                        x = next_x.max(x + 1);
+                        continue;
+                    }
+                    let next_i = i + 1.;
+                    while x < x1 {
+                        let s = x as f32 * x_step + y_off;
+                        if s >= next_i {
+                            break;
+                        }
+                        let n = a + (b - a) * s3(s - i);
+                        if n > 0.64 {
+                            let l = (n - 0.64) / 0.36 * fall;
+                            // Dithered, so a shaft is a haze rather than a slab.
+                            if l > 0.08 {
+                                cv.r.dot_if_visible(row_off + x, 9e3, || {
+                                    (hash3(x as i32, y as i32, tick) < l * 1.6)
+                                        .then(|| (if l > 0.4 { '\\' } else { '·' }, scale((70, 140, 170), 0.25 + l * 0.6)))
+                                });
+                            }
+                        }
+                        x += 1;
                     }
                 }
             }
@@ -2339,22 +2615,29 @@ impl Abyss {
 }
 /// `noise3([s, 0.5, z])` for every `s` of a frame: with y and z fixed the
 /// noise is a smooth blend between one value per lattice column.
+#[derive(Default)]
 struct Shafts {
     base: i32,
     columns: Vec<f32>,
 }
 impl Shafts {
+    #[cfg(test)]
     fn new(z: f32, from: f32, span: f32) -> Self {
+        let mut s = Self::default();
+        s.refresh(z, from, span);
+        s
+    }
+    fn refresh(&mut self, z: f32, from: f32, span: f32) {
         let (zi, fz) = (z.floor() as i32, s3(z - z.floor()));
         let base = from.floor() as i32;
-        let columns = (0..span.max(0.) as i32 + 3)
-            .map(|k| {
-                let at = |z: i32| (hash3(base + k, 0, z) + hash3(base + k, 1, z)) * 0.5;
-                at(zi) + (at(zi + 1) - at(zi)) * fz
-            })
-            .collect();
-        Self { base, columns }
+        self.base = base;
+        self.columns.clear();
+        self.columns.extend((0..span.max(0.) as i32 + 3).map(|k| {
+            let at = |z: i32| (hash3(base + k, 0, z) + hash3(base + k, 1, z)) * 0.5;
+            at(zi) + (at(zi + 1) - at(zi)) * fz
+        }));
     }
+    #[cfg(test)]
     fn at(&self, s: f32) -> f32 {
         let i = flo(s);
         let k = ((i as i32 - self.base).max(0) as usize).min(self.columns.len() - 2);
@@ -2369,6 +2652,87 @@ fn rot_z(p: V, a: f32) -> V {
 }
 
 // ========================================================== load canyon
+pub(crate) fn canyon_ramp() -> &'static [Color; 256] {
+    static RAMP: std::sync::OnceLock<[Color; 256]> = std::sync::OnceLock::new();
+    RAMP.get_or_init(|| {
+        std::array::from_fn(|k| {
+            grad(
+                &[
+                    (0., (45, 30, 100)),
+                    (0.25, (40, 160, 190)),
+                    (0.55, (225, 60, 170)),
+                    (0.8, (255, 150, 50)),
+                    (1., (255, 245, 210)),
+                ],
+                k as f32 / 255.,
+            )
+        })
+    })
+}
+
+/// Precomputed `(-depth * 0.02).exp()` LUT (256 entries covering `0..128` at 0.5 step, linearly interpolated).
+#[inline]
+fn canyon_fade(depth: f32) -> f32 {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = LUT.get_or_init(|| std::array::from_fn(|i| (-(i as f32 * 0.5) * 0.02).exp()));
+    if depth <= 0. {
+        return 1.;
+    }
+    let idx = depth * 2.;
+    if idx >= 255. {
+        return (-depth * 0.02).exp();
+    }
+    let i = idx as usize;
+    let f = idx - i as f32;
+    lut[i] + (lut[i + 1] - lut[i]) * f
+}
+
+struct CanyonScratch {
+    pushed: u64,
+    nx: usize,
+    sub_n: usize,
+    rows: usize,
+    valid: bool,
+    qs: Vec<f32>,
+    ridge: Vec<f32>,
+    fade_k: Vec<f32>,
+    base_v: Vec<f32>,
+    grain: Vec<f32>,
+    static_ceiling: f32,
+    static_h: Vec<f32>,
+    swell: Vec<f32>,
+    heights: Vec<f32>,
+    prev: Vec<Option<Vx>>,
+    cur: Vec<Option<Vx>>,
+    prev_idx: Vec<u32>,
+    cur_idx: Vec<u32>,
+}
+
+impl Default for CanyonScratch {
+    fn default() -> Self {
+        Self {
+            pushed: 0,
+            nx: 0,
+            sub_n: 0,
+            rows: 0,
+            valid: false,
+            qs: Vec::new(),
+            ridge: Vec::new(),
+            fade_k: Vec::new(),
+            base_v: Vec::new(),
+            grain: Vec::new(),
+            static_ceiling: f32::NAN,
+            static_h: Vec::new(),
+            swell: Vec::new(),
+            heights: Vec::new(),
+            prev: Vec::new(),
+            cur: Vec::new(),
+            prev_idx: Vec::new(),
+            cur_idx: Vec::new(),
+        }
+    }
+}
+
 pub(crate) struct Canyon {
     load: SysLoad,
     hist: VecDeque<Vec<f32>>,
@@ -2379,6 +2743,7 @@ pub(crate) struct Canyon {
     sparks: Vec<Mote>,
     /// Dust and embers drifting over the whole canyon, carried back with it.
     drift: Vec<V>,
+    scratch: std::cell::RefCell<CanyonScratch>,
     pulse: Pulse,
     rng: Rng,
 }
@@ -2397,7 +2762,7 @@ impl Canyon {
         let mut rng = Rng::new();
         let width = first.len().max(1) as f32 * LANE_W;
         let drift = (0..DRIFT).map(|_| [rng.next() * width, rng.next() * (PEAK + 3.), rng.next() * HISTORY as f32 * ROW_D]).collect();
-        Self { load, hist, pushed: 0, clock: 0., time: 0., ceiling: 0.25, sparks: vec![], drift, pulse: Pulse::default(), rng }
+        Self { load, hist, pushed: 0, clock: 0., time: 0., ceiling: 0.25, sparks: vec![], drift, scratch: Default::default(), pulse: Pulse::default(), rng }
     }
     fn step(&mut self, dt: f32, sound: &Sound) {
         self.time += dt;
@@ -2474,30 +2839,97 @@ impl Canyon {
         let grain = noise2p(q * 1.7, (self.pushed as f32 - k as f32) * 0.35, 1 << 20) * 0.18;
         PEAK * (v / self.ceiling).clamp(0., 1.).sqrt() * ridge + 0.05 + grain + live
     }
-    /// `height` over the whole lattice, `sub` vertices to a lane: what
-    /// depends only on the column or only on the row is worked out once.
-    fn heights(&self, nx: usize, sub: usize, sound: &Sound) -> Vec<f32> {
-        let qs: Vec<f32> = (0..nx).map(|i| i as f32 / sub as f32).collect();
-        let ridge: Vec<f32> = qs.iter().map(|q| 0.55 + 0.45 * (TAU * (q - 0.5)).cos()).collect();
-        let swell: Vec<f32> = qs.iter().map(|q| sound.bass * 0.4 * (q * 2.7 + self.time * 6.).sin()).collect();
-        let mut out = Vec::with_capacity(nx * self.hist.len());
-        for (k, row) in self.hist.iter().enumerate() {
-            let n = row.len().max(1);
-            let fade = (-(k as f32) * 0.25).exp();
-            let zg = (self.pushed as f32 - k as f32) * 0.35;
-            for (i, &q) in qs.iter().enumerate() {
-                let f = (q - 0.5).clamp(0., n as f32 - 1.);
-                let i0 = flo(f) as usize;
-                let i1 = (i0 + 1).min(n - 1);
-                let s = s3(f - i0 as f32);
-                let v = row.get(i0).copied().unwrap_or(0.) * (1. - s) + row.get(i1).copied().unwrap_or(0.) * s;
-                let grain = noise2p(q * 1.7, zg, 1 << 20) * 0.18;
-                out.push(PEAK * (v / self.ceiling).clamp(0., 1.).sqrt() * ridge[i] + 0.05 + grain + swell[i] * fade);
+    /// Refresh the cached lattice in `scratch`: base `v` and `noise2p` grain
+    /// only recompute when `hist` advances (`self.pushed` changes) or lattice
+    /// dimensions change (~93% of frames reuse them directly!).
+    fn refresh_heights(&self, scratch: &mut CanyonScratch, nx: usize, sub: usize, sound: &Sound) {
+        let rows = self.hist.len();
+        if !scratch.valid || scratch.pushed != self.pushed || scratch.nx != nx || scratch.sub_n != sub || scratch.rows != rows {
+            scratch.pushed = self.pushed;
+            scratch.nx = nx;
+            scratch.sub_n = sub;
+            scratch.rows = rows;
+            scratch.valid = true;
+            scratch.static_ceiling = f32::NAN;
+            scratch.qs.clear();
+            scratch.qs.extend((0..nx).map(|i| i as f32 / sub as f32));
+            scratch.ridge.clear();
+            scratch.ridge.extend(scratch.qs.iter().map(|q| 0.55 + 0.45 * (TAU * (q - 0.5)).cos()));
+            scratch.fade_k.clear();
+            scratch.fade_k.extend((0..rows).map(|k| (-(k as f32) * 0.25).exp()));
+            scratch.base_v.clear();
+            scratch.base_v.reserve(nx * rows);
+            scratch.grain.clear();
+            scratch.grain.reserve(nx * rows);
+            for (k, row) in self.hist.iter().enumerate() {
+                let n = row.len().max(1);
+                let zg = (self.pushed as f32 - k as f32) * 0.35;
+                for &q in &scratch.qs {
+                    let f = (q - 0.5).clamp(0., n as f32 - 1.);
+                    let i0 = flo(f) as usize;
+                    let i1 = (i0 + 1).min(n - 1);
+                    let s = s3(f - i0 as f32);
+                    let v = row.get(i0).copied().unwrap_or(0.) * (1. - s) + row.get(i1).copied().unwrap_or(0.) * s;
+                    scratch.base_v.push(v);
+                    scratch.grain.push(0.05 + noise2p(q * 1.7, zg, 1 << 20) * 0.18);
+                }
             }
         }
-        out
+        if (self.ceiling - scratch.static_ceiling).abs() > 1e-6 || scratch.static_ceiling.is_nan() {
+            scratch.static_ceiling = self.ceiling;
+            let inv_ceil = 1. / self.ceiling;
+            scratch.static_h.clear();
+            scratch.static_h.reserve(nx * rows);
+            for k in 0..rows {
+                let off = k * nx;
+                for i in 0..nx {
+                    let v = scratch.base_v[off + i];
+                    scratch.static_h.push(PEAK * (v * inv_ceil).clamp(0., 1.).sqrt() * scratch.ridge[i] + scratch.grain[off + i]);
+                }
+            }
+        }
+        if sound.bass > 0. {
+            scratch.swell.clear();
+            scratch.swell.extend(scratch.qs.iter().map(|q| sound.bass * 0.4 * (q * 2.7 + self.time * 6.).sin()));
+            scratch.heights.clear();
+            scratch.heights.reserve(nx * rows);
+            for k in 0..rows {
+                let off = k * nx;
+                let fade = scratch.fade_k[k];
+                for i in 0..nx {
+                    scratch.heights.push(scratch.static_h[off + i] + scratch.swell[i] * fade);
+                }
+            }
+        }
+    }
+    /// `height` over the whole lattice, `sub` vertices to a lane.
+    #[cfg(test)]
+    fn heights(&self, nx: usize, sub: usize, sound: &Sound) -> Vec<f32> {
+        let mut scratch = self.scratch.borrow_mut();
+        self.refresh_heights(&mut scratch, nx, sub, sound);
+        if sound.bass > 0. {
+            scratch.heights.clone()
+        } else {
+            scratch.static_h.clone()
+        }
     }
     fn draw(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(
+            cv,
+            sound,
+            gaze,
+            crate::gpu_scene::gpu_active(crate::gpu_scene::SceneKind::Canyon),
+        );
+    }
+    #[cfg(test)]
+    fn draw_reference(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(cv, sound, gaze, false);
+    }
+    #[cfg(test)]
+    fn draw_gpu(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32)) {
+        self.draw_with(cv, sound, gaze, true);
+    }
+    fn draw_with(&self, cv: &mut Canvas, sound: &Sound, gaze: (f32, f32), gpu: bool) {
         let Some(front) = self.hist.front() else { return };
         let n = front.len().max(1);
         let width = n as f32 * LANE_W;
@@ -2521,58 +2953,146 @@ impl Canyon {
         let water = self.load.mem * PEAK;
         let light = norm([-0.45, 0.85, -0.4]);
         let rows = self.hist.len();
-        let heights = self.heights(nx, sub_n, sound);
+        let mut scratch = self.scratch.borrow_mut();
+        self.refresh_heights(&mut scratch, nx, sub_n, sound);
         let hx = LANE_W / sub_n as f32;
         let ceiling = self.ceiling;
-        // The height ramp, looked up rather than blended per cell.
-        let ramp: Vec<Color> = (0..=255)
-            .map(|k| grad(&[(0., (45, 30, 100)), (0.25, (40, 160, 190)), (0.55, (225, 60, 170)), (0.8, (255, 150, 50)), (1., (255, 245, 210))], k as f32 / 255.))
-            .collect();
-        let mut paint = |a: [f32; 3], depth: f32| {
-            let h = a[1];
-            let v = (h / PEAK).clamp(0., 1.);
-            let base = ramp[(v * 255. + 0.5) as usize];
-            let mut color = scale(base, 0.3 + a[0] * 0.85 + a[2] * 0.5);
-            // The shore: where memory's level meets the terrain.
-            let shore = 1. - (h - water).abs() / 0.12;
-            if shore > 0. {
-                return Some(('~', mix(color, (140, 220, 255), 0.5 + shore * 0.5)));
-            }
-            if h < water {
-                color = mix(color, (30, 80, 170), ((water - h) / 2.).min(0.4));
-            }
-            let f = (-depth * 0.02).exp();
-            Some((block((a[0] * 0.8 + a[2] * 0.3) * (0.4 + 0.6 * f)), scale(color, 0.35 + 0.65 * f)))
-        };
-        let mut prev: Vec<Option<Vx>> = vec![None; nx];
-        let mut cur: Vec<Option<Vx>> = vec![None; nx];
-        for k in 0..rows {
-            let z = (k as f32 + scroll) * ROW_D;
-            let stamp = (self.pushed as i64 - k as i64).rem_euclid(16) == 0;
-            for i in 0..nx {
-                let h = heights[k * nx + i];
-                let left = heights[k * nx + i.saturating_sub(1)];
-                let right = heights[k * nx + (i + 1).min(nx - 1)];
-                let near = heights[k.saturating_sub(1) * nx + i];
-                let far = heights[(k + 1).min(rows - 1) * nx + i];
-                let nrm = norm([left - right, 2. * hx, near - far]);
-                let l = 0.22 + dot(nrm, light).max(0.) * 0.85;
-                cur[i] = cv.vx([i as f32 * hx, h, z], [l, h, if stamp { 0.6 } else { 0. }]);
-            }
-            if k > 0 {
-                for i in 0..nx - 1 {
-                    if let (Some(a), Some(b), Some(c), Some(d)) = (prev[i], prev[i + 1], cur[i], cur[i + 1]) {
-                        cv.tri(a, b, c, &mut paint);
-                        cv.tri(b, d, c, &mut paint);
+        if gpu {
+            cv.r.export_depth_with_scale(crate::gpu_scene::DEPTH_SCALE_CANYON);
+            let CanyonScratch { static_h, heights: dyn_h, prev_idx, cur_idx, .. } = &mut *scratch;
+            let heights: &[f32] = if sound.bass > 0. { dyn_h } else { static_h };
+            let mut verts = Vec::with_capacity(rows * nx);
+            let mut indices = Vec::with_capacity(rows.saturating_sub(1) * nx.saturating_sub(1) * 6);
+            prev_idx.clear();
+            prev_idx.resize(nx, u32::MAX);
+            cur_idx.clear();
+            cur_idx.resize(nx, u32::MAX);
+            for k in 0..rows {
+                let z = (k as f32 + scroll) * ROW_D;
+                let stamp = (self.pushed as i64 - k as i64).rem_euclid(16) == 0;
+                let stamp_a = if stamp { 0.6 } else { 0. };
+                for i in 0..nx {
+                    let h = heights[k * nx + i];
+                    let left = heights[k * nx + i.saturating_sub(1)];
+                    let right = heights[k * nx + (i + 1).min(nx - 1)];
+                    let near = heights[k.saturating_sub(1) * nx + i];
+                    let far = heights[(k + 1).min(rows - 1) * nx + i];
+                    let nrm = norm([left - right, 2. * hx, near - far]);
+                    let l = 0.22 + dot(nrm, light).max(0.) * 0.85;
+                    if let Some(vx) = cv.vx([i as f32 * hx, h, z], [l, h, stamp_a]) {
+                        let idx = verts.len() as u32;
+                        verts.push(crate::gpu_scene::SceneVert {
+                            x: vx.x,
+                            y: vx.y,
+                            w: vx.w,
+                            a0: vx.a[0],
+                            a1: vx.a[1],
+                            a2: vx.a[2],
+                            tag: 0,
+                        });
+                        cur_idx[i] = idx;
+                    } else {
+                        cur_idx[i] = u32::MAX;
                     }
                 }
+                if k > 0 {
+                    for i in 0..nx - 1 {
+                        let (a, b, c, d) = (prev_idx[i], prev_idx[i + 1], cur_idx[i], cur_idx[i + 1]);
+                        if a != u32::MAX && b != u32::MAX && c != u32::MAX && d != u32::MAX {
+                            indices.extend_from_slice(&[a, b, c, b, d, c]);
+                        }
+                    }
+                }
+                std::mem::swap(prev_idx, cur_idx);
+                if stamp && k > 0 {
+                    let secs = k as f32 * TICK;
+                    cv.label([-0.6, 0., z], 0., &format!("-{secs:.0}s"), (110, 120, 150));
+                }
             }
-            std::mem::swap(&mut prev, &mut cur);
-            if stamp && k > 0 {
-                let secs = k as f32 * TICK;
-                cv.label([-0.6, 0., z], 0., &format!("-{secs:.0}s"), (110, 120, 150));
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix_u32 = |v: u32| {
+                h ^= v as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix_u32(cv.cols as u32);
+            mix_u32(cv.rows as u32);
+            for v in [cam.pos, cam.fwd, cam.right, cam.up].iter().flatten() {
+                mix_u32(v.to_bits());
+            }
+            for v in [water, ceiling, scroll, self.time, sound.bass, cam.f, cam.aspect] {
+                mix_u32(v.to_bits());
+            }
+            mix_u32(self.pushed as u32);
+            mix_u32((self.pushed >> 32) as u32);
+            mix_u32(verts.len() as u32);
+            mix_u32(indices.len() as u32);
+            crate::gpu_scene::stage(crate::gpu_scene::GpuSceneFrame::Canyon(
+                crate::gpu_scene::CanyonGpuFrame {
+                    cols: cv.cols as u32,
+                    rows: cv.rows as u32,
+                    water,
+                    peak: PEAK,
+                    near: NEAR,
+                    depth_scale: crate::gpu_scene::DEPTH_SCALE_CANYON,
+                    verts,
+                    indices,
+                    print: h.max(1),
+                },
+            ));
+        } else {
+            // The height ramp, hoisted to a static OnceLock table.
+            let ramp = canyon_ramp();
+            let mut paint = |a: [f32; 3], depth: f32| {
+                let h = a[1];
+                let v = (h / PEAK).clamp(0., 1.);
+                let base = ramp[(v * 255. + 0.5) as usize];
+                let mut color = scale(base, 0.3 + a[0] * 0.85 + a[2] * 0.5);
+                // The shore: where memory's level meets the terrain.
+                let shore = 1. - (h - water).abs() / 0.12;
+                if shore > 0. {
+                    return Some(('~', mix(color, (140, 220, 255), 0.5 + shore * 0.5)));
+                }
+                if h < water {
+                    color = mix(color, (30, 80, 170), ((water - h) / 2.).min(0.4));
+                }
+                let f = canyon_fade(depth);
+                Some((block((a[0] * 0.8 + a[2] * 0.3) * (0.4 + 0.6 * f)), scale(color, 0.35 + 0.65 * f)))
+            };
+            let CanyonScratch { static_h, heights: dyn_h, prev, cur, .. } = &mut *scratch;
+            let heights: &[f32] = if sound.bass > 0. { dyn_h } else { static_h };
+            prev.clear();
+            prev.resize(nx, None);
+            cur.clear();
+            cur.resize(nx, None);
+            for k in 0..rows {
+                let z = (k as f32 + scroll) * ROW_D;
+                let stamp = (self.pushed as i64 - k as i64).rem_euclid(16) == 0;
+                for i in 0..nx {
+                    let h = heights[k * nx + i];
+                    let left = heights[k * nx + i.saturating_sub(1)];
+                    let right = heights[k * nx + (i + 1).min(nx - 1)];
+                    let near = heights[k.saturating_sub(1) * nx + i];
+                    let far = heights[(k + 1).min(rows - 1) * nx + i];
+                    let nrm = norm([left - right, 2. * hx, near - far]);
+                    let l = 0.22 + dot(nrm, light).max(0.) * 0.85;
+                    cur[i] = cv.vx([i as f32 * hx, h, z], [l, h, if stamp { 0.6 } else { 0. }]);
+                }
+                if k > 0 {
+                    for i in 0..nx - 1 {
+                        if let (Some(a), Some(b), Some(c), Some(d)) = (prev[i], prev[i + 1], cur[i], cur[i + 1]) {
+                            cv.tri(a, b, c, &mut paint);
+                            cv.tri(b, d, c, &mut paint);
+                        }
+                    }
+                }
+                std::mem::swap(prev, cur);
+                if stamp && k > 0 {
+                    let secs = k as f32 * TICK;
+                    cv.label([-0.6, 0., z], 0., &format!("-{secs:.0}s"), (110, 120, 150));
+                }
             }
         }
+        drop(scratch);
         // Memory floods the canyon; bass ripples the surface.
         let mut wz = 0.;
         while wz < rows as f32 * ROW_D {
@@ -2847,6 +3367,242 @@ pub(crate) mod tests {
         (time(false), time(true))
     }
 
+    pub(crate) fn busy_canyon() -> Canyon {
+        let mut c = Canyon::new();
+        c.rng = Rng(2026);
+        c.time = 19.75;
+        c.load.mem = 0.42;
+        c.load.total = 0.58;
+        let loud = Sound { bass: 0.65, treble: 0.45 };
+        for i in 0..60 {
+            // Deterministic varied core loads across lanes for rich terrain relief.
+            c.load.cores = (0..LANES)
+                .map(|k| 0.12 + 0.78 * (0.5 + 0.5 * (k as f32 * 0.7 + i as f32 * 0.25).sin()))
+                .collect();
+            c.step(1. / 30., &loud);
+        }
+        c.load.mem = 0.42;
+        c
+    }
+
+    pub(crate) fn canyon_both_ways(
+        c: &Canyon,
+        cols: usize,
+        rows: usize,
+        sound: &Sound,
+        gaze: (f32, f32),
+    ) -> (
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        std::sync::Arc<crate::gpu_scene::GpuSceneFrame>,
+    ) {
+        let mut r = Raster::new(cols, rows);
+        let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+        let (mut cpu, mut gpu) = (vec![], vec![]);
+        c.draw_reference(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze);
+        r.recycle_visible(&mut cpu);
+        assert!(crate::gpu_scene::take_staged().is_none(), "CPU Canyon draw stages nothing");
+        c.draw_gpu(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze);
+        r.recycle_visible(&mut gpu);
+        let frame = crate::gpu_scene::take_staged().expect("GPU Canyon draw stages mesh frame");
+        (cpu, gpu, frame)
+    }
+
+    pub(crate) fn canyon_draw_ms(c: &Canyon, cols: usize, rows: usize, sound: &Sound, frames: usize) -> (f64, f64) {
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        let mut time = |gpu: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                c.draw_with(&mut Canvas { r: &mut r, cols, rows, cam }, sound, (0.25, -0.15), gpu);
+                r.recycle_visible(&mut out);
+                let _ = crate::gpu_scene::take_staged();
+            }
+            start.elapsed().as_secs_f64() * 1e3 / frames as f64
+        };
+        let _ = (time(false), time(true));
+        (time(false), time(true))
+    }
+
+    pub(crate) fn busy_neon_avenue() -> cyber::NeonCity {
+        cyber::NeonCity::busy_for_test()
+    }
+
+    pub(crate) fn neon_avenue_both_ways(
+        city: &cyber::NeonCity,
+        cols: usize,
+        rows: usize,
+        sound: &Sound,
+    ) -> (
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        std::sync::Arc<crate::gpu_scene::GpuSceneFrame>,
+    ) {
+        let mut r = Raster::new(cols, rows);
+        let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+        let (mut cpu, mut gpu) = (vec![], vec![]);
+        city.draw_reference(&mut Canvas { r: &mut r, cols, rows, cam }, sound);
+        r.recycle_visible(&mut cpu);
+        assert!(crate::gpu_scene::take_staged().is_none(), "CPU NeonAvenue draw stages nothing");
+        city.draw_gpu(&mut Canvas { r: &mut r, cols, rows, cam }, sound);
+        r.recycle_visible(&mut gpu);
+        let frame = crate::gpu_scene::take_staged().expect("GPU NeonAvenue draw stages mesh frame");
+        (cpu, gpu, frame)
+    }
+
+    pub(crate) fn neon_avenue_draw_ms(city: &cyber::NeonCity, cols: usize, rows: usize, sound: &Sound, frames: usize) -> (f64, f64) {
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        let mut time = |gpu: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                if gpu {
+                    city.draw_gpu(&mut Canvas { r: &mut r, cols, rows, cam }, sound);
+                } else {
+                    city.draw_reference(&mut Canvas { r: &mut r, cols, rows, cam }, sound);
+                }
+                r.recycle_visible(&mut out);
+                let _ = crate::gpu_scene::take_staged();
+            }
+            start.elapsed().as_secs_f64() * 1e3 / frames as f64
+        };
+        let _ = (time(false), time(true));
+        (time(false), time(true))
+    }
+
+    pub(crate) fn busy_abyss() -> Abyss {
+        let mut a = Abyss::new();
+        a.rng = Rng(2026);
+        a.z = 12.0;
+        a.time = 11.4;
+        a.cam_y = floor_h(0., a.z) + 2.4;
+        let box_point = |rng: &mut Rng, cam_y: f32, z: f32| {
+            [rng.signed() * 16., cam_y - 3. + rng.next() * 7., z - 1. + rng.next() * 31.]
+        };
+        a.plankton = (0..5200).map(|_| box_point(&mut a.rng, a.cam_y, a.z)).collect();
+        a.snow = (0..900).map(|_| box_point(&mut a.rng, a.cam_y, a.z)).collect();
+        a.school = SHOALS
+            .iter()
+            .enumerate()
+            .flat_map(|(kind, &(n, _, _))| (0..n).map(move |_| kind))
+            .map(|kind| Fish {
+                p: box_point(&mut a.rng, a.cam_y, a.z),
+                v: [0., 0., 0.],
+                phase: a.rng.next() * TAU,
+                kind,
+            })
+            .collect();
+        a.manta = 0.85;
+        let loud = Sound { bass: 0.7, treble: 0.55 };
+        let quiet = Sound { bass: 0.05, treble: 0.2 };
+        let mut r = Raster::new(240, 68);
+        let mut out = vec![];
+        for i in 0..45 {
+            let gx = (i as f32 * 0.07).sin() * 0.25;
+            let gy = 0.42 + (i as f32 * 0.05).cos() * 0.08;
+            let snd = if i % 10 < 2 { &loud } else { &quiet };
+            a.step(1. / 30., snd, Some((gx, gy)), (gx, gy));
+            if i % 15 == 0 {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., 240, 68, 2.17);
+                a.draw_reference(&mut Canvas { r: &mut r, cols: 240, rows: 68, cam }, snd, (gx, gy));
+                r.recycle_visible(&mut out);
+            }
+        }
+        // Guarantee at least one active bioluminescent wave near the camera view.
+        if a.waves.is_empty() {
+            let eye = a.eye();
+            a.waves.push(([eye[0] + 1.5, a.cam_y - 1.4, a.z + 11.0], 1.1));
+        }
+        a
+    }
+
+    pub(crate) fn abyss_both_ways(
+        a: &Abyss,
+        cols: usize,
+        rows: usize,
+        sound: &Sound,
+        gaze: (f32, f32),
+    ) -> (
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        Vec<crate::asm_direct_bridge::DirectCell>,
+        std::sync::Arc<crate::gpu_scene::GpuSceneFrame>,
+    ) {
+        let mut r = Raster::new(cols, rows);
+        let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+        let (mut cpu, mut gpu) = (vec![], vec![]);
+        a.draw_reference(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze);
+        r.recycle_visible(&mut cpu);
+        assert!(crate::gpu_scene::take_staged().is_none(), "CPU Abyss draw stages nothing");
+        a.draw_gpu(&mut Canvas { r: &mut r, cols, rows, cam }, sound, gaze);
+        r.recycle_visible(&mut gpu);
+        let frame = crate::gpu_scene::take_staged().expect("GPU Abyss draw stages Pass-1 frame");
+        (cpu, gpu, frame)
+    }
+
+    pub(crate) fn abyss_draw_ms(a: &Abyss, cols: usize, rows: usize, sound: &Sound, frames: usize) -> (f64, f64) {
+        let mut r = Raster::new(cols, rows);
+        let mut out = vec![];
+        let mut time = |gpu: bool| {
+            let start = std::time::Instant::now();
+            for _ in 0..frames {
+                let cam = Cam::look([0., 0., -10.], [0., 0., 0.], 1., cols, rows, 2.17);
+                a.draw_with(&mut Canvas { r: &mut r, cols, rows, cam }, sound, (0.15, 0.42), gpu);
+                r.recycle_visible(&mut out);
+                let _ = crate::gpu_scene::take_staged();
+            }
+            start.elapsed().as_secs_f64() * 1e3 / frames as f64
+        };
+        let _ = (time(false), time(true));
+        (time(false), time(true))
+    }
+
+    #[test]
+    fn canyon_neon_and_abyss_gpu_routes_stage_meshes_and_keep_sparse_depths() {
+        let c = busy_canyon();
+        let sound = Sound { bass: 0.5, treble: 0.4 };
+        let (cpu_c, gpu_c, frame_c) = canyon_both_ways(&c, 240, 68, &sound, (0.25, -0.15));
+        assert!(gpu_c.len() < cpu_c.len() / 2, "terrain moved off CPU: {} vs {}", gpu_c.len(), cpu_c.len());
+        assert!(gpu_c.iter().any(|cell| cell.attrs() & crate::horizon_gpu::ATTR_DEPTH != 0));
+        assert!(frame_c.has_pass1());
+
+        let city = busy_neon_avenue();
+        let (cpu_n, gpu_n, frame_n) = neon_avenue_both_ways(&city, 240, 68, &sound);
+        assert!(gpu_n.len() < cpu_n.len() / 2, "facades + street moved off CPU: {} vs {}", gpu_n.len(), cpu_n.len());
+        assert!(gpu_n.iter().any(|cell| cell.attrs() & crate::horizon_gpu::ATTR_DEPTH != 0));
+        assert!(frame_n.has_pass1());
+
+        let abyss = busy_abyss();
+        let (cpu_a, gpu_a, frame_a) = abyss_both_ways(&abyss, 240, 68, &sound, (0.15, 0.42));
+        assert!(gpu_a.len() < cpu_a.len() / 2, "sand + boulders + shafts moved off CPU: {} vs {}", gpu_a.len(), cpu_a.len());
+        assert!(gpu_a.iter().any(|cell| cell.attrs() & crate::horizon_gpu::ATTR_DEPTH != 0));
+        assert!(frame_a.has_pass1());
+        let crate::gpu_scene::GpuSceneFrame::Abyss(af) = frame_a.as_ref() else { panic!("expected Abyss frame") };
+        assert!(af.sand_index_count > 0 && !af.rock_texels.is_empty() && af.shaft_columns.len() >= 2);
+
+        // Without an active layer, draw() uses CPU; with test_active, draw() stages GPU frames.
+        for (kind, scene) in [
+            (crate::gpu_scene::SceneKind::Canyon, Deep::Canyon(busy_canyon())),
+            (crate::gpu_scene::SceneKind::NeonAvenue, Deep::City(busy_neon_avenue())),
+            (crate::gpu_scene::SceneKind::Abyss, Deep::Abyss(busy_abyss())),
+        ] {
+            let mut r = Raster::new(120, 40);
+            let mut cpu_out = vec![];
+            scene.draw(&mut r, 120, 40, 2.0, &sound, (0.2, -0.1));
+            r.recycle_visible(&mut cpu_out);
+            assert!(crate::gpu_scene::take_staged().is_none());
+
+            crate::gpu_scene::set_test_active(kind, true);
+            let mut gpu_out = vec![];
+            scene.draw(&mut r, 120, 40, 2.0, &sound, (0.2, -0.1));
+            r.recycle_visible(&mut gpu_out);
+            crate::gpu_scene::set_test_active(kind, false);
+            assert!(crate::gpu_scene::take_staged().is_some(), "{kind:?} should stage GPU frame when active");
+            assert!(gpu_out.len() < cpu_out.len(), "{kind:?} sparse GPU route should emit fewer CPU cells");
+        }
+    }
+
     #[test]
     fn the_gpu_route_hands_over_every_sparse_cell_with_its_depth_and_the_disk_it_skipped() {
         for (cols, rows, gaze) in [(240, 68, (0.35, -0.2)), (311, 97, (-0.5, 0.3)), (936, 279, (0.2, -0.1))] {
@@ -2871,13 +3627,13 @@ pub(crate) mod tests {
             h.disk::<false>(&mut cv, &sound, (x0 as usize, x1 as usize), (y0 as usize, y1 as usize), frame.hd);
             let mut traced = vec![];
             cv.r.recycle(&mut traced);
-            let depth = |c: &crate::asm_direct_bridge::DirectCell| crate::horizon_gpu::depth_bytes(c.attrs).map_or(f32::INFINITY, crate::horizon_gpu::decode_depth);
-            let mut grid: std::collections::HashMap<(usize, usize), crate::asm_direct_bridge::DirectCell> = gpu.iter().map(|c| ((c.x, c.y), c.clone())).collect();
+            let depth = |c: &crate::asm_direct_bridge::DirectCell| crate::horizon_gpu::depth_bytes(c.attrs()).map_or(f32::INFINITY, crate::horizon_gpu::decode_depth);
+            let mut grid: std::collections::HashMap<(u16, u16), crate::asm_direct_bridge::DirectCell> = gpu.iter().map(|c| ((c.x, c.y), *c)).collect();
             for d in &traced {
                 assert!(d.x as i32 >= x0 && d.x as i32 <= x1 && d.y as i32 >= y0 && d.y as i32 <= y1);
                 let near = grid.get(&(d.x, d.y)).is_none_or(|p| depth(d) <= depth(p));
                 if near {
-                    grid.insert((d.x, d.y), d.clone());
+                    grid.insert((d.x, d.y), *d);
                 }
             }
             let strip = |c: &crate::asm_direct_bridge::DirectCell| (c.x, c.y, c.ch, c.color);
@@ -2891,9 +3647,9 @@ pub(crate) mod tests {
             // the other way, nothing more.
             assert!(differ * 2000 <= want.len().max(1), "{cols}x{rows}: {differ} of {} cells differ", want.len());
             assert!(gpu.len() < cpu.len(), "the disk left the CPU frame");
-            assert!(gpu.iter().any(|c| c.attrs & crate::horizon_gpu::ATTR_DEPTH != 0), "particles carry depth");
-            assert!(gpu.iter().all(|c| c.attrs & 0xffff_ffff == 1));
-            assert!(cpu.iter().all(|c| c.attrs == 1), "the CPU route is unchanged");
+            assert!(gpu.iter().any(|c| c.attrs() & crate::horizon_gpu::ATTR_DEPTH != 0), "particles carry depth");
+            assert!(gpu.iter().all(|c| c.attrs() & 0xffff_ffff == 1));
+            assert!(cpu.iter().all(|c| c.attrs() == 1), "the CPU route is unchanged");
         }
     }
 
@@ -3049,7 +3805,7 @@ pub(crate) mod tests {
             assert_eq!(plain, draw(None), "{which:?} draws the same twice");
             for mask in &masks {
                 let mut want = plain.clone();
-                want.retain(|c| mask.visible(c.x, c.y));
+                want.retain(|c| mask.visible(c.x_usize(), c.y_usize()));
                 assert_eq!(draw(Some(mask)), want, "{which:?}");
             }
         }
@@ -3083,7 +3839,10 @@ pub(crate) mod tests {
         let mut out = vec![];
         r.recycle(&mut out);
         let (xs, ys): (Vec<_>, Vec<_>) = out.iter().map(|c| (c.x, c.y)).unzip();
-        let (w, h) = (xs.iter().max().unwrap() - xs.iter().min().unwrap() + 1, ys.iter().max().unwrap() - ys.iter().min().unwrap() + 1);
+        let (w, h) = (
+            usize::from(xs.iter().max().unwrap() - xs.iter().min().unwrap() + 1),
+            usize::from(ys.iter().max().unwrap() - ys.iter().min().unwrap() + 1),
+        );
         assert_eq!(out.len(), w * h, "a filled rectangle");
         assert!(n >= out.len());
     }

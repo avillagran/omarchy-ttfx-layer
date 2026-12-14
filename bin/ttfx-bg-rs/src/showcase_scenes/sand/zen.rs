@@ -147,6 +147,11 @@ pub(super) struct Zen {
     rest: Vec<char>,
     /// Nearest stone and the distance from its outline, in rows.
     near: Vec<(u8, f32)>,
+    /// Precomputed `(-d.max(0.) / self.zone).exp()` per cell, rebuilt on resize.
+    falloff: Vec<f32>,
+    /// Precomputed per-cell static speckle hash (`hash(seed)`) and heap hash (`hash(seed ^ 0x51ed)`).
+    speck: Vec<f32>,
+    heap_speck: Vec<f32>,
     /// Raked strokes: crest glyph and freshness, 1 when just raked.
     rake: Vec<char>,
     fresh: Vec<f32>,
@@ -181,6 +186,9 @@ impl Zen {
             stones: vec![],
             rest: vec![],
             near: vec![],
+            falloff: vec![],
+            speck: vec![],
+            heap_speck: vec![],
             rake: vec![],
             fresh: vec![],
             heap: vec![],
@@ -253,7 +261,11 @@ impl Play for Zen {
         let n = cols * rows;
         self.rest = vec![NONE; n];
         self.near = vec![(0, f32::MAX); n];
+        self.falloff = vec![0.; n];
+        self.speck = (0..n).map(|i| hash((i as u32).wrapping_mul(2654435761))).collect();
+        self.heap_speck = (0..n).map(|i| hash((i as u32).wrapping_mul(2654435761) ^ 0x51ed)).collect();
         let p = self.period;
+        let inv_zone = 1. / self.zone;
         for y in 0..rows {
             for x in 0..cols {
                 let i = y * cols + x;
@@ -265,6 +277,7 @@ impl Play for Zen {
                     }
                 }
                 self.near[i] = (best.0, best.1);
+                self.falloff[i] = (-best.1.max(0.) * inv_zone).exp();
                 // Rings follow each stone out to the zone; straight combing beyond.
                 self.rest[i] = if best.1 < self.zone {
                     if best.1 > 0. { crest(best.1 / p, best.2 .0 / p, best.2 .1 / p, aspect) } else { NONE }
@@ -422,53 +435,79 @@ impl Play for Zen {
         let light = 0.82 + treble * 0.15 + self.flash * 0.3;
         let neon: Color = (110, 235, 255);
         // Each stone's LEDs tint the sand round it.
-        let glow: Vec<f32> = self.stones.iter().map(|_| 0.22 + bass * 0.55 + self.flash * 0.5).collect();
+        let glow = 0.22 + bass * 0.55 + self.flash * 0.5;
         let frame = (time * 24.) as u32;
         let shimmer = bass * 0.45;
-        let tinted: Vec<Color> = self.stones.iter().map(|s| mix(sand, s.hue, 0.85)).collect();
+        let mut tinted = [sand; 8];
+        for (dst, s) in tinted.iter_mut().zip(&self.stones) {
+            *dst = mix(sand, s.hue, 0.85);
+        }
+        let has_ripples = !self.ripples.is_empty();
+        let comb = self.comb;
+        let comb_done = comb >= cols as f32;
+        let mask = r.shared_mask();
+        let full = [(0, cols)];
         for y in 0..rows {
-            for x in 0..cols {
-                let i = y * cols + x;
-                if self.cut[i] {
-                    continue;
-                }
-                let f = self.fresh[i];
-                let (ch, k) = if f > 0.5 {
-                    (self.rake[i], 0.45 + f * 0.55)
-                } else if (x as f32) < self.comb {
-                    (self.rest[i], 1. - f * 0.8)
-                } else {
-                    (NONE, 0.)
-                };
-                let (s, d) = self.near[i];
-                let s = s as usize;
-                // Beat ripples run out along the rings of their own stone.
-                let mut boost = 0.;
-                for rp in &self.ripples {
-                    if rp.stone == Some(s) {
-                        let off = (d - rp.radius(time)).abs();
-                        if off < p {
-                            boost += rp.strength * (1. - off / p);
+            let spans = mask.as_deref().map_or(full.as_slice(), |m| m.row_spans(y));
+            if spans.is_empty() {
+                continue;
+            }
+            let row = y * cols;
+            for &(x0, x1) in spans {
+                for x in x0..x1 {
+                    let i = row + x;
+                    if self.cut[i] {
+                        continue;
+                    }
+                    let f = self.fresh[i];
+                    let (ch, k) = if f > 0.5 {
+                        (self.rake[i], 0.45 + f * 0.55)
+                    } else if comb_done || (x as f32) < comb {
+                        (self.rest[i], 1. - f * 0.8)
+                    } else {
+                        (NONE, 0.)
+                    };
+                    if ch == NONE && !has_ripples {
+                        let h = self.heap[i];
+                        if h > 0.25 && self.heap_speck[i] < h * 0.55 {
+                            r.dot(x as i32, y as i32, 8., '∙', scale(sand, 0.3 + h * 0.45));
+                        } else if self.speck[i] < 0.045 {
+                            r.dot(x as i32, y as i32, 9., '·', scale(sand, 0.28));
+                        }
+                        continue;
+                    }
+                    let (s, d) = self.near[i];
+                    let s = s as usize;
+                    // Beat ripples run out along the rings of their own stone.
+                    let mut boost = 0.;
+                    if has_ripples {
+                        for rp in &self.ripples {
+                            if rp.stone == Some(s) {
+                                let off = (d - rp.radius(time)).abs();
+                                if off < p {
+                                    boost += rp.strength * (1. - off / p);
+                                }
+                            }
                         }
                     }
-                }
-                if ch == NONE {
-                    let seed = (i as u32).wrapping_mul(2654435761);
-                    if self.heap[i] > 0.25 && hash(seed ^ 0x51ed) < self.heap[i] * 0.55 {
-                        r.dot(x as i32, y as i32, 8., '∙', scale(sand, 0.3 + self.heap[i] * 0.45 + boost * 0.3));
-                    } else if hash(seed) < 0.045 + boost * 0.15 {
-                        r.dot(x as i32, y as i32, 9., '·', scale(sand, 0.28 + boost * 0.5));
+                    if ch == NONE {
+                        let h = self.heap[i];
+                        if h > 0.25 && self.heap_speck[i] < h * 0.55 {
+                            r.dot(x as i32, y as i32, 8., '∙', scale(sand, 0.3 + h * 0.45 + boost * 0.3));
+                        } else if self.speck[i] < 0.045 + boost * 0.15 {
+                            r.dot(x as i32, y as i32, 9., '·', scale(sand, 0.28 + boost * 0.5));
+                        }
+                        continue;
                     }
-                    continue;
+                    let jitter = if shimmer > 0. { (hash((i as u32) ^ frame.wrapping_mul(0x9e37_79b9)) - 0.5) * shimmer } else { 0. };
+                    let near = self.falloff[i] * glow;
+                    let mut colour = mix(sand, tinted[s], near + boost * 0.6);
+                    // A fresh stroke glows, cooling to sand as it ages.
+                    if f > 0.5 {
+                        colour = mix(colour, neon, ((f - 0.5) * 2.).powi(2) * 0.75);
+                    }
+                    r.dot(x as i32, y as i32, 8., ch, scale(colour, (k * light + boost * 0.7) * (1. + jitter)));
                 }
-                let jitter = if shimmer > 0. { (hash((i as u32) ^ frame.wrapping_mul(0x9e37_79b9)) - 0.5) * shimmer } else { 0. };
-                let near = (-d.max(0.) / self.zone).exp() * glow[s];
-                let mut colour = mix(sand, tinted[s], near + boost * 0.6);
-                // A fresh stroke glows, cooling to sand as it ages.
-                if f > 0.5 {
-                    colour = mix(colour, neon, ((f - 0.5) * 2.).powi(2) * 0.75);
-                }
-                r.dot(x as i32, y as i32, 8., ch, scale(colour, (k * light + boost * 0.7) * (1. + jitter)));
             }
         }
         // The light at a let-go ripple's front.
