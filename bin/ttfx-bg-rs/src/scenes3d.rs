@@ -327,6 +327,13 @@ impl Canvas<'_> {
             self.r.dot(x as i32, y as i32, z, ch, c);
         }
     }
+    /// Whether `dot(x, y, z, ..)` would write the cell: on screen, nearer
+    /// than what holds it and not under a window. Lets a caller skip the
+    /// shading of a cell the dot would drop anyway.
+    #[inline]
+    fn shows(&self, x: f32, y: f32, z: f32) -> bool {
+        x >= 0. && y >= 0. && x < self.cols as f32 && y < self.rows as f32 && !self.r.hidden(x as i32 as usize, y as i32 as usize, z)
+    }
     fn point(&mut self, p: V, ch: char, c: Color) -> Option<(f32, f32, f32)> {
         let s = self.cam.project(p)?;
         self.dot(s.0, s.1, s.2, ch, c);
@@ -1805,6 +1812,10 @@ fn floor_h(x: f32, z: f32) -> f32 {
     let ripple = (z * kz(640.) + x * 0.35 + mid * 4.).sin() * 0.035 * (0.4 + big);
     big * 2.2 + mid * 0.45 + ripple - 2.
 }
+/// Above every point of `floor_h`: `big` and `mid` stay below 1 and the
+/// ripple below 0.035 * 1.4, so the floor stays below 2.2 + 0.45 + 0.049 - 2
+/// = 0.699. A point higher than this needs no `floor_h` to know it is above.
+const FLOOR_TOP: f32 = 0.7;
 fn caustic(x: f32, z: f32, t: f32) -> f32 {
     caustic_with(x, z, t, caustic_row(z, t), caustic_column(x, t))
 }
@@ -1993,7 +2004,7 @@ impl Abyss {
         for p in &mut self.snow {
             p[1] -= dt * 0.18;
             p[0] += (t * 0.4 + p[2]).sin() * dt * 0.05;
-            if p[1] < floor_h(p[0], p[2]) || p[1] < lo_y {
+            if (p[1] < FLOOR_TOP && p[1] < floor_h(p[0], p[2])) || p[1] < lo_y {
                 p[1] = hi_y;
             }
             if p[2] < self.z - 1.5 {
@@ -2036,10 +2047,12 @@ impl Abyss {
             m.v = mul(add(m.v, [0., -0.6 * dt, 0.]), (-dt * 0.9).exp());
             m.p = add(m.p, mul(m.v, dt));
             m.life -= dt * 0.3;
-            let floor = floor_h(m.p[0], m.p[2]);
-            if m.p[1] < floor {
-                m.p[1] = floor;
-                m.v = [0., 0., 0.];
+            if m.p[1] < FLOOR_TOP {
+                let floor = floor_h(m.p[0], m.p[2]);
+                if m.p[1] < floor {
+                    m.p[1] = floor;
+                    m.v = [0., 0., 0.];
+                }
             }
         }
         self.plume.retain(|m| m.life > 0.);
@@ -2416,6 +2429,11 @@ impl Abyss {
         // Water: plankton, glowing where a ring passes or near the lamp.
         for (i, p) in self.plankton.iter().enumerate() {
             let Some((x, y, z)) = cam.project(*p) else { continue };
+            // What `dot` would drop (off screen, behind something nearer or
+            // under a window) is not shaded at all.
+            if !cv.shows(x, y, z) {
+                continue;
+            }
             let f = fog(z);
             let tw = 0.5 + 0.5 * (t * 2.2 + i as f32).sin();
             let bio = self.bio(*p);
@@ -2466,13 +2484,13 @@ impl Abyss {
             }
         }
         for p in &self.snow {
-            if let Some((x, y, z)) = cam.project(*p) {
+            if let Some((x, y, z)) = cam.project(*p).filter(|&(x, y, z)| cv.shows(x, y, z)) {
                 let f = fog(z);
                 cv.dot(x, y, z, '.', mix(fog_col, (190, 200, 210), f * 0.8));
             }
         }
         for m in &self.plume {
-            if let Some((x, y, z)) = cam.project(m.p) {
+            if let Some((x, y, z)) = cam.project(m.p).filter(|&(x, y, z)| cv.shows(x, y, z)) {
                 let f = fog(z);
                 cv.dot(x, y, z, if m.life > 0.7 { ':' } else { '·' }, mix(fog_col, scale(sand, 0.4 + m.life * 0.6), f));
             }
@@ -3216,6 +3234,17 @@ pub(crate) mod tests {
         let mut out = vec![];
         r.recycle_visible(&mut out);
         out
+    }
+
+    #[test]
+    fn the_abyss_floor_stays_under_its_bound() {
+        let mut top = f32::MIN;
+        for i in 0..400 {
+            for j in 0..4096 {
+                top = top.max(floor_h(i as f32 * 0.37 - 70., j as f32 * 0.25 + 0.013 * i as f32));
+            }
+        }
+        assert!(top < FLOOR_TOP, "{top}");
     }
 
     #[test]

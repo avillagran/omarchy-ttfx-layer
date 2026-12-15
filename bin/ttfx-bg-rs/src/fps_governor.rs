@@ -306,12 +306,18 @@ fn take_rested_in_period() -> bool {
 
 /// Whether `level` is a clean divisor candidate for a display capped at `top`.
 /// On 120 Hz displays, skip non-divisor 90 fps so steps stay 120 <-> 60 <-> 40
-/// <-> 30 <-> 24 <-> 20 with zero 3:4 vsync judder.
+/// <-> 30 <-> 24 <-> 20 with zero 3:4 vsync judder. On 60 Hz displays, skip
+/// non-divisor 40 fps (3:2 judder: frames alternate 1 and 2 refreshes), so
+/// steps go 60 <-> 30 <-> 24 <-> 20 <-> 15. 24 stays: it is the cinema rate
+/// old laptops hold, and it settles far below the GPU budget there.
 fn level_allowed_for_top(level: f64, top: f64) -> bool {
     if level > top {
         return false;
     }
     if (top - 120.0).abs() < 1.5 && (level - 90.0).abs() < 0.5 {
+        return false;
+    }
+    if (top - 60.0).abs() < 1.5 && (level - 40.0).abs() < 0.5 {
         return false;
     }
     true
@@ -1748,13 +1754,39 @@ mod tests {
 
     #[test]
     fn stepping_up_needs_margin_and_stepping_down_needs_excess() {
-        // 1.0 ms affords 50 fps: below 1.15 x 60 = 69, so 40 holds; 30 needs 1.15 x 40 = 46 to step up.
-        assert_eq!(next_cap(40.0, 1000.0, 0.05, 60.0), 40.0);
-        assert_eq!(next_cap(30.0, 1150.0, 0.05, 60.0), 30.0);
-        assert_eq!(next_cap(30.0, 1000.0, 0.05, 60.0), 40.0);
+        // On 120 Hz, where 40 divides the refresh: 1.0 ms affords 50 fps,
+        // below 1.15 x 60 = 69, so 40 holds; 30 needs 1.15 x 40 = 46 to step up.
+        assert_eq!(next_cap(40.0, 1000.0, 0.05, 120.0), 40.0);
+        assert_eq!(next_cap(30.0, 1150.0, 0.05, 120.0), 30.0);
+        assert_eq!(next_cap(30.0, 1000.0, 0.05, 120.0), 40.0);
         // 1.3 ms affords 38 fps: below 0.9 x 40 only once under 36.
-        assert_eq!(next_cap(40.0, 1300.0, 0.05, 60.0), 40.0);
-        assert_eq!(next_cap(40.0, 1400.0, 0.05, 60.0), 30.0);
+        assert_eq!(next_cap(40.0, 1300.0, 0.05, 120.0), 40.0);
+        assert_eq!(next_cap(40.0, 1400.0, 0.05, 120.0), 30.0);
+        // On 60 Hz 40 judders (3:2), so the same 50 fps holds 30 and 60
+        // steps straight down to it.
+        assert_eq!(next_cap(30.0, 1000.0, 0.05, 60.0), 30.0);
+        assert_eq!(next_cap(60.0, 1000.0, 0.05, 60.0), 30.0);
+        // 60 still needs 1.15 x 60 = 69 from 30: 0.7 ms affords 71.
+        assert_eq!(next_cap(30.0, 700.0, 0.05, 60.0), 60.0);
+    }
+
+    #[test]
+    fn sixty_hertz_never_settles_on_a_judder_rate() {
+        let cpu = |fps: f64| Affordable { cpu: fps, gpu: f64::INFINITY };
+        for afford in [15.0, 20.0, 24.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 69.0, 80.0] {
+            for current in LEVELS {
+                let level = pick_level(current, cpu(afford), 60.0);
+                assert!(60.0 % level == 0.0 || level == 24.0, "{current} -> {level} at {afford} fps affordable");
+            }
+        }
+        // A 40 recalled from a 120 Hz run snaps to 30 on 60 Hz.
+        assert_eq!(snap_level_for_top(40.0, 60.0), 30.0);
+        assert_eq!(snap_level_for_top(40.0, 120.0), 40.0);
+        // The mbp-intel case: 35.6% busy at 40 fps less the 6.8% baseline is
+        // 0.72% per fps; at 60 that is 43% > 30%, so 60 steps to 30, not 40.
+        let a = affordable_fps(500.0, 0.35, Some((0.356 - 0.068) / 40.0), 0.30);
+        assert_eq!(pick_level(60.0, a, 60.0), 30.0);
+        assert_eq!(pick_level(30.0, a, 60.0), 30.0);
     }
 
     #[test]
@@ -1822,9 +1854,11 @@ mod tests {
 
     #[test]
     fn without_a_gpu_meter_only_the_cpu_counts() {
-        // 1800 us at 8% affords 44.4 fps (< 40 * 1.15 = 46), so 30 holds; 1600 us affords 50 -> 40.
-        assert_eq!(pick_level(30.0, affordable_fps(1800.0, 0.08, None, 0.30), 60.0), 30.0);
-        assert_eq!(pick_level(30.0, affordable_fps(1600.0, 0.08, None, 0.30), 60.0), 40.0);
+        // 1800 us at 8% affords 44.4 fps (< 40 * 1.15 = 46), so 30 holds; 1600 us affords 50 -> 40
+        // on 120 Hz, and 30 holds on 60 Hz, where 40 would judder.
+        assert_eq!(pick_level(30.0, affordable_fps(1800.0, 0.08, None, 0.30), 120.0), 30.0);
+        assert_eq!(pick_level(30.0, affordable_fps(1600.0, 0.08, None, 0.30), 120.0), 40.0);
+        assert_eq!(pick_level(30.0, affordable_fps(1600.0, 0.08, None, 0.30), 60.0), 30.0);
     }
 
     #[test]
@@ -2225,7 +2259,8 @@ mod tests {
         let cpu = |fps: f64| Affordable { cpu: fps, gpu: f64::INFINITY };
         assert_eq!(pick_level(60.0, cpu(25.0), 60.0), 24.0);
         assert_eq!(pick_level(60.0, cpu(29.9), 60.0), 24.0);
-        assert_eq!(pick_level(60.0, cpu(30.0), 60.0), 40.0, "half or more: one level");
+        assert_eq!(pick_level(60.0, cpu(30.0), 60.0), 30.0, "half or more: one level, past 40 on 60 Hz");
+        assert_eq!(pick_level(60.0, cpu(30.0), 120.0), 40.0, "half or more: one level");
         assert_eq!(pick_level(144.0, cpu(50.0), 144.0), 40.0);
         // On 120 Hz the jump never lands on 90.
         assert_eq!(pick_level(120.0, cpu(59.0), 120.0), 40.0);
@@ -2255,8 +2290,10 @@ mod tests {
         assert!(!presentation_saturated(60.0, 5.0, counts(300, 0, 0, 0)));
         assert!(!presentation_saturated(60.0, 0.0, counts(300, 200, 298, 200)));
         // Where it steps to: what was served, and at least one level down.
-        assert_eq!(saturation_level(60.0, 45.0, 60.0), 40.0);
-        assert_eq!(saturation_level(60.0, 55.0, 60.0), 40.0);
+        assert_eq!(saturation_level(60.0, 45.0, 60.0), 30.0, "no 40 on 60 Hz");
+        assert_eq!(saturation_level(60.0, 55.0, 60.0), 30.0);
+        assert_eq!(saturation_level(60.0, 45.0, 120.0), 40.0);
+        assert_eq!(saturation_level(60.0, 55.0, 120.0), 40.0);
         assert_eq!(saturation_level(60.0, 22.0, 60.0), 20.0);
         assert_eq!(saturation_level(24.0, 10.0, 60.0), 15.0);
         assert_eq!(saturation_level(120.0, 100.0, 120.0), 60.0, "never 90 on 120 Hz");

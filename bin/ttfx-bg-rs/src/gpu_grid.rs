@@ -470,6 +470,18 @@ impl GpuGrid {
     /// so cell bounds are exact.
     pub fn glyph_slot_cache_status(&self)->Option<usize>{self.slot_cache.as_ref().map(|_|crate::glyph_slot_cache::SlotCache::payload_bytes())}
 
+    /// The rows the next upload sends, per plane, and whether they are tracked.
+    #[cfg(test)]
+    pub(crate) fn dirty_rows_state(&self) -> (&[Vec<bool>; 2], bool) {
+        (&self.dirty_rows, self.dirty_rows_valid)
+    }
+    /// What an upload leaves: no dirty rows, and the next ones tracked.
+    #[cfg(test)]
+    pub(crate) fn uploaded_for_test(&mut self) {
+        self.clear_stale();
+        self.dirty_rows_valid = true;
+    }
+
     #[allow(dead_code)]
     pub fn damage_tiles(&mut self) -> Option<Vec<bool>> {
         let mut tiles = Vec::new();
@@ -531,6 +543,25 @@ impl GpuGrid {
     /// damaged (equivalent to `damage_tiles() == None`). Reuses `tiles`'s
     /// allocation across frames.
     pub fn damage_tiles_into(&mut self, tiles: &mut Vec<bool>) -> bool {
+        self.damage_tiles_impl::<false>(tiles)
+    }
+
+    /// As `damage_tiles_into`, for a caller that reports the whole surface
+    /// once `is_damage_dense` holds (the Wayland layer). On a dense frame,
+    /// once more than half the tiles are dirty the remaining rows are told
+    /// apart by their row digests alone, without reading either plane, and
+    /// every tile of a changed row counts as dirty: `tiles` may then be a
+    /// superset, while `is_damage_dense` and the dirty rows the next upload
+    /// sends are exactly what `damage_tiles_into` gives (a row digest covers
+    /// every byte a row of a dense plane without high glyph bytes holds, so
+    /// digests that differ mean bytes that differ). A camera that moves
+    /// every frame (silicon's orbit) saturates within the first rows, so most
+    /// of the 2 x 4 bytes per cell are never read.
+    pub fn damage_tiles_into_coarse(&mut self, tiles: &mut Vec<bool>) -> bool {
+        self.damage_tiles_impl::<true>(tiles)
+    }
+
+    fn damage_tiles_impl<const COARSE: bool>(&mut self, tiles: &mut Vec<bool>) -> bool {
         let full = self.force_full || self.prev_fg.len() != self.fg.len();
         let (cols, rows) = (self.cols, self.rows);
         let (tx, ty) = (cols.div_ceil(TILE_W), rows.div_ceil(TILE_H));
@@ -579,8 +610,22 @@ impl GpuGrid {
                     && self.prev_row_digests.len() == rows;
                 let row_digests = self.row_digests.as_slice();
                 let prev_row_digests = self.prev_row_digests.as_slice();
+                let half = tx * ty / 2;
                 for y in 0..rows {
                     if use_digests && row_digests[y] == prev_row_digests[y] {
+                        continue;
+                    }
+                    if COARSE && use_digests && dirty_tiles > half {
+                        // Dense already: the digests differ, so the row does.
+                        if track_dirty {
+                            self.dirty_rows[0][y] = true;
+                            self.dirty_any[0] = true;
+                        }
+                        let tile_row = (y / TILE_H) * tx;
+                        for t in &mut tiles[tile_row..tile_row + tx] {
+                            dirty_tiles += !*t as usize;
+                            *t = true;
+                        }
                         continue;
                     }
                     let row_off = y * row_bytes;
@@ -1239,10 +1284,11 @@ impl GpuGrid {
         let tiles_wide = self.cols.div_ceil(TILE_W);
         // Adjacent cells often carry the same glyph and style (a wall, road
         // edge or beam), even when their colors differ. Avoid hashing those
-        // runs. This memo lives only for this atlas fill/retry.
+        // runs. This memo lives only for this atlas fill/retry. Sparse frames
+        // use it too: one compare is cheaper than the slot cache's lookup even
+        // when it misses, and the sparse 3D scenes (abyss, neon-avenue) list
+        // their cells in rows of shared glyphs.
         let mut last_glyph = None::<(char, u64, u16)>;
-        // Sparse frames pay no run-key work: their glyphs are often varied
-        // grains or letters, for which the general slot cache already wins.
 
         for cell in cells.iter().chain(overlay.iter()) {
             let cx = cell.x_usize();
@@ -1274,9 +1320,7 @@ impl GpuGrid {
             let mut slot = 0u16;
             if !blank && attrs & HIDDEN == 0 {
                 let style = attrs & STYLE_BITS;
-                let known = if DENSE {
-                    last_glyph.and_then(|(ch, attrs, cached)| (ch == cell.ch && attrs == style).then_some(cached))
-                } else { None };
+                let known = last_glyph.and_then(|(ch, attrs, cached)| (ch == cell.ch && attrs == style).then_some(cached));
                 slot = match known {
                     Some(s) => s,
                     None => match self.slot_for(cell.ch, style)? {
@@ -1284,7 +1328,7 @@ impl GpuGrid {
                         None => return Ok(false),
                     }
                 };
-                if DENSE { last_glyph = Some((cell.ch, style, slot)); }
+                last_glyph = Some((cell.ch, style, slot));
             }
             let (r, g, b) = cell.color;
             self.fg[i..i + 4].copy_from_slice(&[r, g, b, (slot & 0xff) as u8]);

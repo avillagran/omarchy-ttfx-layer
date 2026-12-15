@@ -788,7 +788,7 @@ pub fn run(
                             grid.skip_damage_full_motion();
                             false
                         } else {
-                            grid.damage_tiles_into(&mut tiles_buf)
+                            grid.damage_tiles_into_coarse(&mut tiles_buf)
                         };
                         // P4 — Dense & full-motion GPU mesh short-circuit: skip
                         // tiles_to_rects, history union, and coalesce_rects;

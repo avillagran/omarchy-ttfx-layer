@@ -726,6 +726,10 @@ impl Raster {
         }
         let _ = self.export_depth_scale.take();
         let mut emitted = 0usize;
+        // Neighbouring cells mostly share a glyph: the id of the last one
+        // interned spares the table lookup. Only `intern` can renumber the
+        // table, and it refreshes this pair whenever it is called.
+        let (mut last_ch, mut last_id) = (' ', 0u16);
         for y in 0..rows {
             let row_start = y * cols;
             let row_end = row_start + cols;
@@ -757,7 +761,13 @@ impl Raster {
                             plane.fg[off..off + 4].fill(0);
                             continue;
                         }
-                        let id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                        let id = if ch == last_ch {
+                            last_id
+                        } else {
+                            last_id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                            last_ch = ch;
+                            last_id
+                        };
                         plane.fg[off..off + 4].copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
                         if id >= 256 {
                             if !plane.has_hi {
@@ -786,7 +796,13 @@ impl Raster {
                         if SKIP_BLANK && ch == ' ' && color == (0, 0, 0) {
                             continue;
                         }
-                        let id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                        let id = if ch == last_ch {
+                            last_id
+                        } else {
+                            last_id = if ch == ' ' { 0u16 } else { table.intern(ch, 1) };
+                            last_ch = ch;
+                            last_id
+                        };
                         let off = cell_i * 4;
                         plane.fg[off..off + 4].copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
                         if id >= 256 {

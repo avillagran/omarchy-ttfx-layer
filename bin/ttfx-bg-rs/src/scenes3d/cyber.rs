@@ -200,9 +200,31 @@ const fn fade_table() -> [f32; FADE_LEN + 1] {
     }
     t
 }
-fn fade(x: f32) -> f32 {
-    FADE[((x * FADE_STEPS_PER_UNIT + 0.5) as usize).min(FADE_LEN)]
+/// The `FADE` entry for `x`. Through `i32` rather than `usize`: on x86-64 a
+/// float to unsigned 64-bit cast is a branchy sequence, and this runs for
+/// every cell of the board. The clamp gives what the saturating `usize` cast
+/// gave for every input (negative and NaN to 0, past the end to the end).
+#[inline]
+fn fade_index(x: f32) -> usize {
+    ((x * FADE_STEPS_PER_UNIT + 0.5) as i32).clamp(0, FADE_LEN as i32) as usize
 }
+fn fade(x: f32) -> f32 {
+    FADE[fade_index(x)]
+}
+/// The board's two cells, copper grid and bare laminate, at every fog level
+/// of `FADE`: `scale` once per level instead of once per cell.
+fn board_shades() -> &'static [[Color; 2]; FADE_LEN + 1] {
+    static SHADES: OnceLock<Box<[[Color; 2]; FADE_LEN + 1]>> = OnceLock::new();
+    SHADES.get_or_init(|| {
+        let mut t = Box::new([[(0, 0, 0); 2]; FADE_LEN + 1]);
+        for (shade, &fog) in t.iter_mut().zip(FADE.iter()) {
+            *shade = [scale(BOARD_GRID, fog), scale(BOARD_BARE, fog)];
+        }
+        t
+    })
+}
+const BOARD_GRID: Color = (40, 120, 70);
+const BOARD_BARE: Color = (8, 34, 20);
 
 /// Value noise in [0, 1) on a plane: half the lookups of `noise3`.
 fn noise2(x: f32, y: f32) -> f32 {
@@ -1917,14 +1939,15 @@ impl Silicon {
             cv.point(head, '■', s.color);
         }
         // The board, with its copper grid.
+        let shades = board_shades();
         let mut board = |a: [f32; 3], d: f32| {
             let (x, z) = (a[0], a[1]);
-            let fog = fade((d - 18.).max(0.) * (1. / 40.));
+            let shade = &shades[fade_index((d - 18.).max(0.) * (1. / 40.))];
             let near_grid = (x - flo(x + 0.5)).abs() < 0.12 && (z - flo(z + 0.5)).abs() < 0.12;
             if near_grid {
-                Some(('·', scale((40, 120, 70), fog)))
+                Some(('·', shade[0]))
             } else {
-                Some(('░', scale((8, 34, 20), fog)))
+                Some(('░', shade[1]))
             }
         };
         poly(cv, &[([-BOARD, -0.05, -BOARD], [-BOARD, -BOARD, 0.]), ([BOARD, -0.05, -BOARD], [BOARD, -BOARD, 0.]), ([BOARD, -0.05, BOARD], [BOARD, BOARD, 0.]), ([-BOARD, -0.05, BOARD], [-BOARD, BOARD, 0.])], &mut board);
@@ -2062,6 +2085,19 @@ mod tests {
             if x >= 0. {
                 assert!((fade(x) - (-x).exp()).abs() <= (-x).exp() * 0.005 + 1e-7, "{x}");
             }
+        }
+    }
+
+    #[test]
+    fn the_fog_index_and_the_board_shades_are_what_they_replace() {
+        let old = |x: f32| ((x * FADE_STEPS_PER_UNIT + 0.5) as usize).min(FADE_LEN);
+        let mut xs: Vec<f32> = (-20_000..400_000).map(|i| i as f32 * 1e-4).collect();
+        xs.extend([-1e30, -5., -0.002, -0., 0., 16.408, 16.41, 1e9, 3e9, 1e30, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
+        for x in xs {
+            assert_eq!(fade_index(x), old(x), "{x}");
+        }
+        for (i, shade) in board_shades().iter().enumerate() {
+            assert_eq!(*shade, [scale(BOARD_GRID, FADE[i]), scale(BOARD_BARE, FADE[i])], "{i}");
         }
     }
 

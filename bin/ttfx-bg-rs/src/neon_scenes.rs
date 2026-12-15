@@ -2345,3 +2345,130 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod producer_cost {
+    use super::*;
+
+    /// The layer's coarse damage on exact dense scene frames: the same dense
+    /// verdict and dirty rows as the exact diff, tiles a superset of its
+    /// tiles, and the same tiles while under half are dirty.
+    #[test]
+    fn coarse_damage_keeps_the_verdict_and_the_rows() {
+        use crate::gpu_grid::GpuGrid;
+        use crate::render_profile::RenderProfile;
+        let (cols, rows) = (203, 61);
+        let (mut saturated, mut tracked) = (0, 0);
+        for name in ["silicon", "sand-clock-glass", "neon-city"] {
+            let mut scene = Scene::new(Style::parse(name).unwrap());
+            let mut cells = vec![];
+            let mut plane = crate::frame_handoff::CellPlane::default();
+            let mut table = crate::frame_handoff::GlyphTable::new();
+            let mut grids = [GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped), GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped)];
+            for g in &mut grids {
+                g.set_size(cols as i32 * 4, rows as i32 * 8, 1.);
+            }
+            scene.draw(cols, rows, 2.17, &mut cells);
+            for frame in 0..60 {
+                // Still frames now and then, so clean rows are kept apart too.
+                if frame % 7 != 3 {
+                    scene.step(1. / 30., Some((0.3, 0.6)), Sound { bass: 0.4, treble: 0.3 });
+                }
+                let (_, used_plane) = scene.draw_frame(cols, rows, 2.17, &mut cells, Some((&mut plane, &mut table)));
+                let mut tiles = [vec![], vec![]];
+                let mut whole = [false; 2];
+                for (k, g) in grids.iter_mut().enumerate() {
+                    if used_plane {
+                        let mut copy = crate::frame_handoff::CellPlane { cols: plane.cols, rows: plane.rows, fg: plane.fg.clone(), hi: plane.hi.clone(), has_hi: plane.has_hi, row_digests: plane.row_digests.clone(), glyph_epoch: plane.glyph_epoch, glyph_count: plane.glyph_count };
+                        g.fill_from_plane(&mut copy, table.entries(), &[]).unwrap();
+                    } else {
+                        g.fill(&cells).unwrap();
+                    }
+                    whole[k] = if k == 0 { g.damage_tiles_into(&mut tiles[k]) } else { g.damage_tiles_into_coarse(&mut tiles[k]) };
+                }
+                let ctx = format!("{name} frame {frame}");
+                assert_eq!(whole[0], whole[1], "{ctx}");
+                assert_eq!(grids[0].is_damage_dense(), grids[1].is_damage_dense(), "{ctx}");
+                assert_eq!(grids[0].dirty_rows_state(), grids[1].dirty_rows_state(), "{ctx}");
+                tracked += grids[0].dirty_rows_state().1 as usize;
+                for g in &mut grids {
+                    g.uploaded_for_test();
+                }
+                if whole[0] {
+                    assert!(tiles[0].iter().zip(&tiles[1]).all(|(a, b)| !*a || *b), "{ctx}: a superset");
+                    if grids[0].is_damage_dense() {
+                        saturated += (tiles[0] != tiles[1]) as usize;
+                    } else {
+                        assert_eq!(tiles[0], tiles[1], "{ctx}");
+                    }
+                }
+            }
+        }
+        assert!(saturated > 0 && tracked > 100, "coarse frames {saturated}, tracked {tracked}");
+    }
+
+    /// The producer loop of `run` (step, draw into the plane or the cell
+    /// list, take the staged Pass-1 frame) and the layer's `fill` and
+    /// `damage` steps, timed per phase on exact scene frames.
+    // SCENES="silicon abyss" cargo test --release --no-default-features producer_frame_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual cost report"]
+    fn producer_frame_cost() {
+        use crate::gpu_grid::GpuGrid;
+        use crate::render_profile::RenderProfile;
+        let names = std::env::var("SCENES").unwrap_or_else(|_| "silicon abyss neon-avenue".into());
+        let frames: usize = std::env::var("FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        for kind in crate::gpu_scene::SceneKind::ALL {
+            crate::gpu_scene::set_test_active(kind, true);
+        }
+        for name in names.split_whitespace() {
+            for (cols, rows) in [(355usize, 83usize), (936, 279)] {
+                let mut scene = Scene::new(Style::parse(name).unwrap());
+                let mut cells = vec![];
+                let mut plane = crate::frame_handoff::CellPlane::default();
+                let mut table = crate::frame_handoff::GlyphTable::new();
+                let mut grid = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped);
+                grid.set_size(cols as i32 * 4, rows as i32 * 8, 1.);
+                let mut tiles = vec![];
+                let sound = Sound { bass: 0.35, treble: 0.3 };
+                let mut cost = [Duration::ZERO; 4];
+                let (mut n_plane, mut n_cells) = (0usize, 0usize);
+                let mut sink = 0u64;
+                scene.draw(cols, rows, 2.17, &mut cells);
+                for frame in 0..frames + 30 {
+                    let t0 = Instant::now();
+                    scene.step(1. / 40., None, sound);
+                    let t1 = Instant::now();
+                    let (print, used_plane) = scene.draw_frame(cols, rows, 2.17, &mut cells, Some((&mut plane, &mut table)));
+                    let staged = crate::gpu_scene::take_staged();
+                    let t2 = Instant::now();
+                    sink ^= print ^ staged.as_ref().map_or(0, |s| s.print());
+                    if used_plane {
+                        grid.fill_from_plane(&mut plane, table.entries(), &[]).unwrap();
+                    } else {
+                        grid.fill_with_overlay(&cells, &[]).unwrap();
+                    }
+                    let t3 = Instant::now();
+                    if staged.as_ref().is_some_and(|s| s.is_full_motion()) {
+                        grid.skip_damage_full_motion();
+                    } else {
+                        std::hint::black_box(grid.damage_tiles_into_coarse(&mut tiles));
+                    }
+                    let t4 = Instant::now();
+                    if frame >= 30 {
+                        for (c, d) in cost.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3]) {
+                            *c += d;
+                        }
+                        if used_plane { n_plane += 1 } else { n_cells += cells.len() }
+                    }
+                }
+                let us = |d: Duration| d.as_secs_f64() * 1e6 / frames as f64;
+                eprintln!(
+                    "PRODUCER {name} {cols}x{rows}: step={:.1}us draw={:.1}us producer={:.1}us | fill={:.1}us damage={:.1}us | plane_frames={n_plane}/{frames} cells/frame={} sink={}",
+                    us(cost[0]), us(cost[1]), us(cost[0] + cost[1]), us(cost[2]), us(cost[3]),
+                    n_cells / frames.max(1), sink & 1
+                );
+            }
+        }
+    }
+}
