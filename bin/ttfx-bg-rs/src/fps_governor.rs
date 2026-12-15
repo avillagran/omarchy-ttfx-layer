@@ -16,8 +16,8 @@
 //! remembered per scene, so the next start skips the climb: short runs such as
 //! a screensaver look right from the first frame on any machine. A finer grid
 //! the user asked for raises the CPU budget by as much as it raises the work,
-//! up to `MAX_BUDGET`. On battery the ceiling drops to the lowest level, and it
-//! comes back when the charger does; `TTFX_BG_ON_BATTERY=full` keeps it.
+//! up to `MAX_BUDGET`. On battery the ceiling drops to `BATTERY_FPS` (20 fps),
+//! and it comes back when the charger does; `TTFX_BG_ON_BATTERY=full` keeps it.
 //!
 //! With the grid on `auto`, the governor also learns how fine a grid the
 //! machine affords: a scene that holds the display's rate with room for more
@@ -41,8 +41,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Ceilings the governor moves between. It comes down one level at a time
-/// and climbs as far as the measured cost allows.
-pub const LEVELS: [f64; 8] = [20.0, 24.0, 30.0, 40.0, 60.0, 90.0, 120.0, 144.0];
+/// (or straight to what it affords when that is under half the current
+/// level) and climbs as far as the measured cost allows. 15 fps is the floor a
+/// GPU-bound old iGPU (Ivy Bridge HD 4000) can still hold inside the budget.
+pub const LEVELS: [f64; 9] = [15.0, 20.0, 24.0, 30.0, 40.0, 60.0, 90.0, 120.0, 144.0];
+/// Ceiling on battery: a fixed contract, independent of the lowest level.
+const BATTERY_FPS: f64 = 20.0;
 pub const AUTO_START_FPS: f64 = 60.0;
 /// The top level when the display's refresh rate is unknown.
 const DEFAULT_TOP: f64 = 60.0;
@@ -53,9 +57,26 @@ const DEFAULT_GPU_BUDGET: f64 = 0.30;
 const HIGH_FPS_GPU_BUDGET: f64 = 0.20;
 const HIGH_FPS_GPU_SCALE: f64 = HIGH_FPS_GPU_BUDGET / DEFAULT_GPU_BUDGET;
 /// Maximum ambient GPU baseline subtracted on active-busy counters (Apple AGX,
-/// AMD, NVML). Keeps startup frames from zeroing out the scene's own GPU cost
-/// while Intel RC6 (`IdleResidency`) retains full ambient subtraction.
+/// AMD, NVML). Keeps startup frames from zeroing out the scene's own GPU cost.
 const MAX_ACTIVE_GPU_BASELINE: f64 = 0.08;
+/// Maximum ambient baseline on Intel RC6 (`IdleResidency`). A desktop at rest
+/// keeps the GPU in RC6 almost all the time (0.1% busy on a Broadwell
+/// MacBook Pro); more than this during calibration is the outgoing scene or
+/// start-up work, not ambient load.
+const MAX_IDLE_RESIDENCY_BASELINE: f64 = 0.25;
+/// Share of the raw whole-GPU busy fraction always charged to the scene, so a
+/// period below `GPU_BASELINE_SUBTRACT * baseline` never reads as free.
+const MIN_ATTRIBUTED_GPU_SHARE: f64 = 0.20;
+/// Sibling RC6 counter directories, in order of preference. Only the first one
+/// with a readable counter is used: `power/` holds aliases of `gt/gt0/`.
+const IDLE_RESIDENCY_DIRS: [&str; 3] = ["gt/gt0", "power", "device/tile0/gt0/gtidle"];
+/// Idle-residency counters summed within one directory. Ivy Bridge keeps
+/// `rc6_residency_ms` frozen and counts its idle time in `rc6p_residency_ms`.
+/// `media_rc6_residency_ms` is the media engine, never the render GT.
+const IDLE_RESIDENCY_FILES: [&str; 4] = ["rc6_residency_ms", "rc6p_residency_ms", "rc6pp_residency_ms", "idle_residency_ms"];
+/// Periods of at least a second in which an idle counter that never advanced
+/// stays frozen before the meter is retired (about 15 s).
+const IDLE_STALL_PERIODS: u32 = 3;
 const MAX_BUDGET: f64 = 1.00;
 const POWER_SUPPLIES: &str = "/sys/class/power_supply";
 /// Step up only when the next level would still sit comfortably inside the
@@ -67,9 +88,21 @@ const UP_MARGIN_GPU: f64 = 1.15;
 const UP_PERIODS: u32 = 2;
 const DOWN_MARGIN: f64 = 0.9;
 const PERIOD: Duration = Duration::from_secs(5);
-/// Fast first check on AC cold starts (no cached learned FPS), stepping down
-/// immediately if over budget before switching to normal 5 s periods.
+/// Fast first check on every AC start, even from a remembered ceiling: it can
+/// only step down, so a stale cached 60 fps recovers in 2 s instead of 30 s.
 const COLD_START_PERIOD: Duration = Duration::from_secs(2);
+/// When the affordable rate falls under this share of the current level, the
+/// governor drops straight to the highest level it affords.
+const FAST_DOWN_SHARE: f64 = 0.5;
+/// Presented (or deliberately skipped) frames under this share of the ceiling,
+/// while the scene changes at the ceiling, mean the compositor or GPU cannot
+/// keep up: frames are being coalesced behind pending frame callbacks.
+const PRESENT_SATURATION: f64 = 0.85;
+/// Periods in a row presentation must fall behind before stepping down.
+const SATURATION_PERIODS: u32 = 2;
+/// Periods after a saturation step-down during which the governor will not
+/// climb back to the level that saturated (one minute).
+const SATURATION_HOLD_PERIODS: u32 = 12;
 /// Window used to sample system-wide GPU baseline before judging the scene.
 const GPU_BASELINE_WINDOW: Duration = Duration::from_millis(250);
 /// Fraction of the measured system-wide GPU baseline subtracted from samples.
@@ -112,6 +145,15 @@ static CAP_MILLI: AtomicU32 = AtomicU32::new(0);
 /// ticks rather than presented frames keeps the cost estimate stable when an
 /// effect goes quiet and skips redraws.
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Frames the Wayland layer actually swapped to the compositor.
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Frames the Wayland layer consumed carrying a visible change: what the scene
+/// asks to present. A settled scene (a sand clock at rest) asks for none.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// Times the Wayland layer settled pending changes, by a swap or by skipping
+/// one because nothing that shows changed. Fewer than `CHANGES` means changes
+/// were coalesced while a frame callback was pending.
+static RESOLVED: AtomicU64 = AtomicU64::new(0);
 /// Whether a producer is currently clamped below its governor ceiling by `Rest`.
 static RESTING: AtomicBool = AtomicBool::new(false);
 /// Latched whenever `note_resting(true)` is observed during a governor period,
@@ -168,6 +210,83 @@ pub fn note_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Called right after each successful buffer swap of the Wayland layer.
+pub fn note_present() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Called when the Wayland layer consumes a frame that changes what it shows.
+pub fn note_content_change() {
+    CHANGES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Called when the Wayland layer settles its pending changes, with a swap or
+/// by skipping one (covered output, nothing visible changed).
+pub fn note_resolved() {
+    RESOLVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Producer and presentation counters at one instant.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FrameCounts {
+    ticks: u64,
+    presents: u64,
+    changes: u64,
+    resolved: u64,
+}
+
+impl FrameCounts {
+    fn now() -> Self {
+        Self {
+            ticks: TICKS.load(Ordering::Relaxed),
+            presents: PRESENTS.load(Ordering::Relaxed),
+            changes: CHANGES.load(Ordering::Relaxed),
+            resolved: RESOLVED.load(Ordering::Relaxed),
+        }
+    }
+
+    fn since(self, earlier: Self) -> Self {
+        Self {
+            ticks: self.ticks.saturating_sub(earlier.ticks),
+            presents: self.presents.saturating_sub(earlier.presents),
+            changes: self.changes.saturating_sub(earlier.changes),
+            resolved: self.resolved.saturating_sub(earlier.resolved),
+        }
+    }
+}
+
+/// Frames the GPU cost of a period is divided by: presented frames, which is
+/// what the compositor and GPU work per, once there are enough of them to be
+/// a rate; producer ticks otherwise (no Wayland layer, or a settled scene that
+/// presents a handful of frames whose GPU cost does not scale with the cap).
+fn gpu_frames(d: FrameCounts, min_frames: u64) -> u64 {
+    if d.presents >= min_frames.max(1) {
+        d.presents
+    } else {
+        d.ticks
+    }
+}
+
+/// Whether presentation fell behind a scene that tried to run at `cap` for
+/// `secs`. Only frames that carried a visible change count as demand, and
+/// skipped swaps (nothing visible changed, covered output) count as served,
+/// so a settled scene whose unchanged frames are never swapped is never
+/// mistaken for a saturated GPU.
+fn presentation_saturated(cap: f64, secs: f64, d: FrameCounts) -> bool {
+    if d.presents == 0 || cap <= 0.0 || secs <= 0.0 {
+        return false;
+    }
+    let need = cap * PRESENT_SATURATION * secs;
+    d.ticks as f64 >= need && d.changes as f64 >= need && (d.resolved as f64) < need
+}
+
+/// Where a saturated presentation steps down to: the highest allowed level the
+/// served rate reaches, and at least one level below the current one.
+fn saturation_level(current: f64, served_fps: f64, top: f64) -> f64 {
+    let index = LEVELS.iter().position(|l| *l >= current).unwrap_or(LEVELS.len() - 1);
+    snap_level_for_top(served_fps, top).min(level_below(index, top))
+}
+
 /// Record whether the producer's `Rest` policy is clamping below its requested
 /// governor ceiling. Any resting frame inside a governor period isolates that
 /// period from EMA, cap, density, and disk-cache updates.
@@ -195,6 +314,16 @@ fn level_allowed_for_top(level: f64, top: f64) -> bool {
         return false;
     }
     true
+}
+
+/// The highest allowed level below `LEVELS[index]` for `top`, or the floor.
+fn level_below(index: usize, top: f64) -> f64 {
+    LEVELS[..index]
+        .iter()
+        .copied()
+        .rev()
+        .find(|l| level_allowed_for_top(*l, top))
+        .unwrap_or(LEVELS[0])
 }
 
 /// Snap an arbitrary or recalled FPS ceiling to the highest allowed level at or
@@ -261,12 +390,23 @@ fn unmetered_gpu_limits(top: f64, has_meter: bool, gpu_scene: bool) -> (f64, boo
 }
 
 /// Up to the highest level, no higher than `top`, that fits both budgets
-/// with margin; one level down when the current one does not fit either.
+/// with margin; one level down when the current one does not fit either, or
+/// straight down to the highest level it affords when that is under half of
+/// the current one (60 -> 15 in one period instead of five).
 pub fn pick_level(current: f64, a: Affordable, top: f64) -> f64 {
     let index = LEVELS.iter().position(|l| *l >= current).unwrap_or(LEVELS.len() - 1);
     let level = LEVELS[index];
     if level > top {
         return top;
+    }
+    let afford = a.cpu.min(a.gpu);
+    if index > 0 && afford < current * FAST_DOWN_SHARE {
+        return LEVELS
+            .iter()
+            .copied()
+            .filter(|l| *l <= afford && level_allowed_for_top(*l, top))
+            .last()
+            .unwrap_or(LEVELS[0]);
     }
     if !level_allowed_for_top(level, top) {
         if let Some(up) = LEVELS[index + 1..]
@@ -278,20 +418,10 @@ pub fn pick_level(current: f64, a: Affordable, top: f64) -> f64 {
         {
             return up;
         }
-        return LEVELS[..index]
-            .iter()
-            .copied()
-            .rev()
-            .find(|l| level_allowed_for_top(*l, top))
-            .unwrap_or(LEVELS[0]);
+        return level_below(index, top);
     }
     if index > 0 && a.cpu.min(gpu_affordable_for(level, a.gpu)) < level * DOWN_MARGIN {
-        return LEVELS[..index]
-            .iter()
-            .copied()
-            .rev()
-            .find(|l| level_allowed_for_top(*l, top))
-            .unwrap_or(LEVELS[0]);
+        return level_below(index, top);
     }
     LEVELS[index + 1..]
         .iter()
@@ -445,8 +575,9 @@ pub struct DensityLearning {
 
 /// How busy the GPU is, from the kernel or the vendor's library.
 enum GpuMeter {
-    /// Milliseconds the GPU spent idle (Intel RC6); busy = 1 - idle / elapsed.
-    IdleResidency(PathBuf),
+    /// Milliseconds the GPU spent idle (Intel RC6), summed over the sibling
+    /// counters of one directory; busy = 1 - idle / elapsed.
+    IdleResidency(Vec<PathBuf>),
     /// Instantaneous busy percentage (AMD), averaged over samples.
     BusyPercent(PathBuf),
     /// Monotonic nanoseconds the GPU spent busy (Apple AGX under Asahi,
@@ -465,11 +596,8 @@ impl GpuMeter {
             .collect();
         cards.sort();
         for card in cards {
-            for idle in ["power/rc6_residency_ms", "gt/gt0/rc6_residency_ms", "device/tile0/gt0/gtidle/idle_residency_ms"] {
-                let path = card.join(idle);
-                if read_number(&path).is_some() {
-                    return Some(GpuMeter::IdleResidency(path));
-                }
+            if let Some(files) = idle_residency_files(&card) {
+                return Some(GpuMeter::IdleResidency(files));
             }
             let busy = card.join("device/gpu_busy_percent");
             if read_number(&busy).is_some() {
@@ -536,15 +664,56 @@ impl GpuMeter {
 
     fn max_baseline(&self) -> f64 {
         match self {
-            GpuMeter::IdleResidency(_) => 1.0,
+            GpuMeter::IdleResidency(_) => MAX_IDLE_RESIDENCY_BASELINE,
             GpuMeter::BusyNs(_) | GpuMeter::BusyPercent(_) | GpuMeter::Nvml(_) => MAX_ACTIVE_GPU_BASELINE,
         }
     }
 
     fn describe(&self) -> String {
         match self {
-            GpuMeter::IdleResidency(p) | GpuMeter::BusyPercent(p) | GpuMeter::BusyNs(p) => p.display().to_string(),
+            GpuMeter::IdleResidency(files) => describe_files(files),
+            GpuMeter::BusyPercent(p) | GpuMeter::BusyNs(p) => p.display().to_string(),
             GpuMeter::Nvml(_) => "NVML".to_string(),
+        }
+    }
+}
+
+/// The idle-residency counters of a card: every readable one among
+/// `IDLE_RESIDENCY_FILES` in the first of `IDLE_RESIDENCY_DIRS` that has any.
+/// Directories are never mixed: `power/` repeats `gt/gt0/` and would count
+/// the same idle time twice.
+fn idle_residency_files(card: &Path) -> Option<Vec<PathBuf>> {
+    IDLE_RESIDENCY_DIRS.iter().find_map(|dir| {
+        let dir = card.join(dir);
+        let files: Vec<PathBuf> = IDLE_RESIDENCY_FILES
+            .iter()
+            .map(|name| dir.join(name))
+            .filter(|path| read_number(path).is_some())
+            .collect();
+        (!files.is_empty()).then_some(files)
+    })
+}
+
+/// Total idle milliseconds over all counters; `None` if any one is unreadable,
+/// so a partial sum never reads as a sudden burst of busy time.
+fn read_idle_sum(files: &[PathBuf]) -> Option<f64> {
+    files.iter().map(|path| read_number(path)).sum()
+}
+
+/// `dir/name` for one counter, `dir/{a,b}` for several in one directory.
+fn describe_files(files: &[PathBuf]) -> String {
+    match files {
+        [] => String::new(),
+        [one] => one.display().to_string(),
+        [first, ..] => {
+            let names: Vec<String> = files
+                .iter()
+                .map(|p| p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned()))
+                .collect();
+            match first.parent() {
+                Some(dir) => format!("{}/{{{}}}", dir.display(), names.join(",")),
+                None => names.join(","),
+            }
         }
     }
 }
@@ -650,10 +819,24 @@ fn read_number(path: &Path) -> Option<f64> {
 }
 
 /// Subtract `baseline * GPU_BASELINE_SUBTRACT` from a whole-GPU busy fraction
-/// so ambient desktop/compositor GPU load (e.g. Intel RC6 baseline ~46%) is not
-/// charged against the scene.
+/// so ambient desktop/compositor GPU load is not charged against the scene,
+/// while always charging at least `MIN_ATTRIBUTED_GPU_SHARE` of the raw
+/// fraction: a period that reads below the baseline is not a free scene, and
+/// must not let the governor climb blindly to the top level.
 fn subtract_gpu_baseline(raw_busy: f64, baseline: f64) -> f64 {
-    (raw_busy - baseline * GPU_BASELINE_SUBTRACT).clamp(0.0, 1.0)
+    (raw_busy - baseline * GPU_BASELINE_SUBTRACT)
+        .max(raw_busy * MIN_ATTRIBUTED_GPU_SHARE)
+        .clamp(0.0, 1.0)
+}
+
+/// What baseline calibration measured and kept.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Calibration {
+    /// Raw busy fraction over the window; `None` when the meter gave no
+    /// reading (an idle counter that has not advanced yet).
+    raw: Option<f64>,
+    /// Baseline kept: the raw fraction clamped to the meter's maximum.
+    baseline: f64,
 }
 
 /// Busy fraction of the GPU over a period, sampled once a second.
@@ -665,24 +848,47 @@ struct GpuSampler {
     busy_sum: f64,
     samples: u32,
     baseline: f64,
+    /// Whether the idle counter has ever moved forward. Until it has, its
+    /// readings prove nothing: a frozen counter would read as 100% busy.
+    ever_advanced: bool,
+    /// Periods of at least a second in a row the idle counter stood still.
+    stalled: u32,
 }
 
 impl GpuSampler {
     fn new(meter: GpuMeter) -> Self {
         let idle_start = match &meter {
-            GpuMeter::IdleResidency(p) => read_number(p).unwrap_or(0.0),
+            GpuMeter::IdleResidency(files) => read_idle_sum(files).unwrap_or(0.0),
             _ => 0.0,
         };
         let busy_ns_start = match &meter {
             GpuMeter::BusyNs(p) => read_busy_ns(p).unwrap_or(0),
             _ => 0,
         };
-        Self { meter, idle_start, busy_ns_start, since: Instant::now(), busy_sum: 0.0, samples: 0, baseline: 0.0 }
+        Self {
+            meter,
+            idle_start,
+            busy_ns_start,
+            since: Instant::now(),
+            busy_sum: 0.0,
+            samples: 0,
+            baseline: 0.0,
+            ever_advanced: false,
+            stalled: 0,
+        }
+    }
+
+    /// An idle counter that stood still for `IDLE_STALL_PERIODS` periods and
+    /// never moved: no meter at all, rather than a GPU forever 100% busy.
+    fn unproven(&self) -> bool {
+        self.stalled >= IDLE_STALL_PERIODS && !self.ever_advanced
     }
 
     /// Measure the ambient system-wide GPU busy fraction over `window` before
-    /// steady-state judging begins.
-    fn calibrate_baseline(&mut self, window: Duration) -> f64 {
+    /// steady-state judging begins. The window is far shorter than a second,
+    /// so an idle counter that does not move during it is not counted as
+    /// stalled: it gets real periods to prove itself.
+    fn calibrate_baseline(&mut self, window: Duration) -> Calibration {
         let _ = self.raw_take();
         if self.needs_periodic_sample() {
             let step = (window / 5).max(Duration::from_millis(20));
@@ -693,9 +899,31 @@ impl GpuSampler {
         } else {
             std::thread::sleep(window);
         }
-        let base = self.raw_take().unwrap_or(0.0).clamp(0.0, self.meter.max_baseline());
-        self.baseline = base;
-        base
+        let raw = self.raw_take();
+        let baseline = raw.unwrap_or(0.0).clamp(0.0, self.meter.max_baseline());
+        self.baseline = baseline;
+        Calibration { raw, baseline }
+    }
+
+    /// Busy fraction from an idle-residency total `idle` read `elapsed_ms`
+    /// after the previous one, rebasing on every read. A counter that went
+    /// backwards (reset, wrap) or has never advanced gives no reading.
+    fn idle_busy(&mut self, idle: f64, elapsed_ms: f64) -> Option<f64> {
+        let delta = idle - self.idle_start;
+        self.idle_start = idle;
+        if delta < 0.0 {
+            return None;
+        }
+        if delta > 0.0 {
+            self.ever_advanced = true;
+            self.stalled = 0;
+        } else if elapsed_ms >= 1000.0 {
+            self.stalled = self.stalled.saturating_add(1);
+        }
+        if !self.ever_advanced {
+            return None;
+        }
+        Some((1.0 - delta / elapsed_ms.max(1.0)).clamp(0.0, 1.0))
     }
 
     fn needs_periodic_sample(&self) -> bool {
@@ -717,12 +945,10 @@ impl GpuSampler {
     /// Raw busy fraction since the last call, restarting the period.
     fn raw_take(&mut self) -> Option<f64> {
         let busy = match &self.meter {
-            GpuMeter::IdleResidency(p) => {
-                let idle = read_number(p)?;
+            GpuMeter::IdleResidency(files) => {
+                let idle = read_idle_sum(files)?;
                 let elapsed_ms = self.since.elapsed().as_secs_f64() * 1000.0;
-                let busy = 1.0 - (idle - self.idle_start) / elapsed_ms.max(1.0);
-                self.idle_start = idle;
-                Some(busy.clamp(0.0, 1.0))
+                self.idle_busy(idle, elapsed_ms)
             }
             GpuMeter::BusyNs(p) => {
                 let busy_ns = read_busy_ns(p)?;
@@ -884,7 +1110,7 @@ fn power_ceiling(supplies: &Path, profile: PowerProfile, hold_battery: bool) -> 
         return Some((POWER_SAVER_FPS, "power-saver"));
     }
     if hold_battery && on_battery(supplies) {
-        return Some((LEVELS[0], "battery"));
+        return Some((BATTERY_FPS, "battery"));
     }
     None
 }
@@ -995,19 +1221,44 @@ pub fn start_remembering(
                     let never_stop = std::sync::atomic::AtomicBool::new(false);
                     let mut gpu = meter.map(GpuSampler::new);
                     if let Some(g) = gpu.as_mut() {
-                        let base = g.calibrate_baseline(GPU_BASELINE_WINDOW);
-                        if base >= 0.01 {
-                            log(format!("fps governor: calibrated GPU baseline {:.1}% (subtracting {:.1}%)", base * 100.0, base * GPU_BASELINE_SUBTRACT * 100.0));
+                        let cal = g.calibrate_baseline(GPU_BASELINE_WINDOW);
+                        match cal.raw {
+                            None => log(format!(
+                                "fps governor: no GPU baseline reading ({} has not advanced yet), baseline 0%",
+                                g.meter.describe()
+                            )),
+                            Some(raw) if raw > cal.baseline + 1e-9 => log(format!(
+                                "fps governor: calibration read {:.1}% GPU busy, above the {:.0}% ambient cap (start-up or outgoing scene); baseline {:.1}% (subtracting {:.1}%)",
+                                raw * 100.0,
+                                g.meter.max_baseline() * 100.0,
+                                cal.baseline * 100.0,
+                                cal.baseline * GPU_BASELINE_SUBTRACT * 100.0
+                            )),
+                            Some(_) if cal.baseline >= 0.01 => log(format!(
+                                "fps governor: calibrated GPU baseline {:.1}% (subtracting {:.1}%)",
+                                cal.baseline * 100.0,
+                                cal.baseline * GPU_BASELINE_SUBTRACT * 100.0
+                            )),
+                            Some(_) => {}
                         }
                     }
                     let _ = take_rested_in_period();
                     let mut last_cpu = process_cpu_us();
-                    let mut last_ticks = TICKS.load(Ordering::Relaxed);
+                    let mut last_frames = FrameCounts::now();
                     let mut periods = 0u32;
-                    let mut cold_start_pending = !had_memory && power_limit.is_none();
+                    // Every start on mains gets the fast check; it only ever
+                    // steps down, so a remembered ceiling loses nothing by it.
+                    let mut cold_start_pending = power_limit.is_none();
+                    // A remembered ceiling the fast check had to lower is stale:
+                    // the first steady period that holds writes the new one.
+                    let mut memory_stale = false;
                     let mut cpu_ema: Option<f64> = None;
                     let mut gpu_ema: Option<f64> = None;
                     let mut up_streak = 0u32;
+                    // Periods in a row presentation fell behind, and the level
+                    // it saturated at with the periods its hold has left.
+                    let mut saturated_streak = 0u32;
+                    let mut saturation_hold: Option<(f64, u32)> = None;
                     // Each period's density verdict, while they all point the same way.
                     let mut verdicts: Vec<i32> = Vec::new();
                     let mut learned = false;
@@ -1017,7 +1268,8 @@ pub fn start_remembering(
                             crate::occlusion::wait_while_hidden(&never_stop);
                             let _ = take_rested_in_period();
                             last_cpu = process_cpu_us();
-                            last_ticks = TICKS.load(Ordering::Relaxed);
+                            last_frames = FrameCounts::now();
+                            saturated_streak = 0;
                             if let Some(g) = gpu.as_mut() {
                                 let _ = g.take();
                             }
@@ -1044,11 +1296,22 @@ pub fn start_remembering(
                             }
                         }
                         let cpu = process_cpu_us();
-                        let ticks = TICKS.load(Ordering::Relaxed);
-                        let (d_cpu, d_ticks) = (cpu.saturating_sub(last_cpu), ticks.saturating_sub(last_ticks));
+                        let now_frames = FrameCounts::now();
+                        let frames = now_frames.since(last_frames);
+                        let (d_cpu, d_ticks) = (cpu.saturating_sub(last_cpu), frames.ticks);
                         last_cpu = cpu;
-                        last_ticks = ticks;
+                        last_frames = now_frames;
                         let gpu_busy = gpu.as_mut().and_then(GpuSampler::take);
+                        if let Some(g) = gpu.as_ref().filter(|g| g.unproven()) {
+                            // Frozen since start: no meter, so the unmetered
+                            // limits apply instead of a GPU forever 100% busy.
+                            log(format!(
+                                "fps governor: {} never advanced in {IDLE_STALL_PERIODS} periods, dropping the GPU meter",
+                                g.meter.describe()
+                            ));
+                            gpu = None;
+                            gpu_ema = None;
+                        }
                         let rested = take_rested_in_period();
                         let next_power = power_ceiling(supplies, profiles.read(), battery_holds_env());
                         let (effective_top, lock_density_zero) = unmetered_gpu_limits(top, gpu.is_some(), gpu_scene_active());
@@ -1060,6 +1323,7 @@ pub fn start_remembering(
                                 None => (remembered(&memory, effective_top), "mains"),
                             };
                             up_streak = 0;
+                            saturated_streak = 0;
                             set_cap(cap);
                             log(format!("fps governor: {label} power, {cap} fps"));
                         }
@@ -1071,8 +1335,10 @@ pub fn start_remembering(
                         // never poisons EMAs, cap, density, or disk caches.
                         if rested {
                             up_streak = 0;
+                            saturated_streak = 0;
                             continue;
                         }
+                        let secs = sleep_period.as_secs_f64();
                         if cold_start_pending {
                             cold_start_pending = false;
                             periods = WARMUP_PERIODS;
@@ -1080,14 +1346,15 @@ pub fn start_remembering(
                             if d_ticks < min_ticks {
                                 continue;
                             }
-                            let fps_now = d_ticks as f64 / sleep_period.as_secs_f64();
+                            let gpu_fps = gpu_frames(frames, min_ticks) as f64 / secs;
                             let raw_cpu = d_cpu as f64 / d_ticks as f64;
-                            let raw_gpu = gpu_busy.map(|b| b / fps_now);
+                            let raw_gpu = gpu_busy.map(|b| b / gpu_fps);
                             let affordable = affordable_fps(raw_cpu, budget, raw_gpu, gpu_budget);
                             let current = cap().unwrap_or(AUTO_START_FPS.min(effective_top));
                             let next = pick_level(current, affordable, effective_top);
                             if next < current {
                                 up_streak = 0;
+                                memory_stale = had_memory;
                                 set_cap(next);
                                 log(format!(
                                     "fps governor: cold-start {current:.0} -> {next:.0} fps ({raw_cpu:.0} us/frame, {:.1}% cpu{} over {d_ticks} frames; affordable cpu {:.0} gpu {:.0})",
@@ -1096,7 +1363,9 @@ pub fn start_remembering(
                                     affordable.cpu,
                                     affordable.gpu,
                                 ));
-                            } else if next > current {
+                            } else if next > current && !had_memory {
+                                // A cold start with no memory may begin its climb;
+                                // a remembered ceiling is never raised early.
                                 up_streak = 1;
                             }
                             continue;
@@ -1104,20 +1373,45 @@ pub fn start_remembering(
                         periods += 1;
                         // Paused (covered, locked, screen off) or still warming up: no data.
                         if periods <= WARMUP_PERIODS || d_ticks < MIN_TICKS_PER_PERIOD {
+                            saturated_streak = 0;
                             continue;
                         }
-                        let fps_now = d_ticks as f64 / sleep_period.as_secs_f64();
+                        let gpu_fps = gpu_frames(frames, MIN_TICKS_PER_PERIOD) as f64 / secs;
                         let cpu_cost = ema(cpu_ema, d_cpu as f64 / d_ticks as f64);
                         cpu_ema = Some(cpu_cost);
                         if let Some(busy) = gpu_busy {
-                            gpu_ema = Some(ema(gpu_ema, busy / fps_now));
+                            gpu_ema = Some(ema(gpu_ema, busy / gpu_fps));
                         }
                         let affordable = affordable_fps(cpu_cost, budget, gpu_ema, gpu_budget);
                         let current = cap().unwrap_or(AUTO_START_FPS.min(effective_top));
                         let mut next = pick_level(current, affordable, effective_top);
+                        // Presentation: a scene changing at the ceiling whose
+                        // frames the compositor cannot take as fast.
+                        let served_fps = frames.resolved as f64 / secs;
+                        let saturated = presentation_saturated(current, secs, frames);
+                        saturated_streak = if saturated { saturated_streak + 1 } else { 0 };
+                        saturation_hold = saturation_hold.and_then(|(level, left)| (left > 1).then(|| (level, left - 1)));
+                        let mut saturation_note = String::new();
+                        if saturated_streak >= SATURATION_PERIODS {
+                            saturated_streak = 0;
+                            let target = saturation_level(current, served_fps, effective_top);
+                            if target < next {
+                                next = target;
+                            }
+                            saturation_hold = Some((current, SATURATION_HOLD_PERIODS));
+                            saturation_note = format!(
+                                ", presentation saturated: {:.0} presented / {:.0} changed fps",
+                                frames.presents as f64 / secs,
+                                frames.changes as f64 / secs,
+                            );
+                        }
+                        let climb_blocked = saturated || saturation_hold.is_some_and(|(level, _)| next >= level);
                         if next > current {
                             up_streak += 1;
-                            if up_streak < UP_PERIODS {
+                            if climb_blocked {
+                                up_streak = 0;
+                                next = current;
+                            } else if up_streak < UP_PERIODS {
                                 next = current;
                             }
                         } else {
@@ -1125,17 +1419,22 @@ pub fn start_remembering(
                         }
                         if (next - current).abs() >= 0.5 {
                             up_streak = 0;
+                            memory_stale = false;
                             set_cap(next);
                             if let Some(path) = memory.as_deref() {
                                 remember(path, next);
                             }
                             log(format!(
-                                "fps governor: {current:.0} -> {next:.0} fps ({cpu_cost:.0} us/frame, {:.1}% cpu{} over {d_ticks} frames; affordable cpu {:.0} gpu {:.0})",
+                                "fps governor: {current:.0} -> {next:.0} fps ({cpu_cost:.0} us/frame, {:.1}% cpu{} over {d_ticks} frames; affordable cpu {:.0} gpu {:.0}{saturation_note})",
                                 d_cpu as f64 / sleep_period.as_micros() as f64 * 100.0,
                                 gpu_busy.map_or(String::new(), |b| format!(", gpu {:.0}% busy", b * 100.0)),
                                 affordable.cpu,
                                 affordable.gpu,
                             ));
+                        } else if std::mem::take(&mut memory_stale) {
+                            if let Some(path) = memory.as_deref() {
+                                remember(path, current);
+                            }
                         }
                         // Once per run: a scene on its way up or down has not settled yet.
                         if let Some(d) = density.as_ref().filter(|_| !learned) {
@@ -1232,6 +1531,8 @@ mod tests {
         assert_eq!(recall(&path), None);
         remember(&path, 60.0);
         assert_eq!(recall(&path), Some(60.0));
+        remember(&path, 15.0);
+        assert_eq!(recall(&path), Some(15.0), "the 15 fps floor is a level");
         std::fs::write(&path, "57\n").unwrap();
         assert_eq!(recall(&path), None);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1249,7 +1550,9 @@ mod tests {
     #[test]
     fn a_heavy_effect_steps_down_one_level() {
         assert_eq!(next_cap(24.0, 4000.0, 0.08, 60.0), 20.0);
-        assert_eq!(next_cap(20.0, 10_000.0, 0.05, 60.0), 20.0);
+        // 5 fps affordable is under half of 20: straight to the 15 fps floor, and no lower.
+        assert_eq!(next_cap(20.0, 10_000.0, 0.05, 60.0), 15.0);
+        assert_eq!(next_cap(15.0, 10_000.0, 0.05, 60.0), 15.0);
     }
 
     #[test]
@@ -1430,7 +1733,7 @@ mod tests {
         std::fs::write(dir.join("BAT0/status"), "Discharging\n").unwrap();
         std::fs::write(dir.join("BAT0/capacity"), "50\n").unwrap();
         assert!(!low_battery(&dir));
-        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, true), Some((LEVELS[0], "battery")));
+        assert_eq!(power_ceiling(&dir, PowerProfile::Normal, true), Some((BATTERY_FPS, "battery")));
         assert_eq!(power_ceiling(&dir, PowerProfile::PowerSaver, true), Some((POWER_SAVER_FPS, "power-saver")));
 
         std::fs::write(dir.join("BAT0/capacity"), "19\n").unwrap();
@@ -1476,12 +1779,31 @@ mod tests {
 
     #[test]
     fn gpu_baseline_subtraction_unlocks_high_ambient_igpu() {
-        // Intel RC6 bare desktop reads ~46% busy; scene brings total to 55%.
-        // Subtracting 0.46 * 0.85 = 0.391 leaves 0.159 attributed to the scene.
-        let attributed = subtract_gpu_baseline(0.55, 0.46);
-        assert!((attributed - 0.159).abs() < 1e-6, "{attributed}");
-        assert_eq!(subtract_gpu_baseline(0.30, 0.46), 0.0, "clamps at 0");
+        // A capped Intel RC6 ambient of 25%; the scene brings the total to 55%.
+        // Subtracting 0.25 * 0.85 = 0.2125 leaves 0.3375 attributed to the scene.
+        let attributed = subtract_gpu_baseline(0.55, MAX_IDLE_RESIDENCY_BASELINE);
+        assert!((attributed - 0.3375).abs() < 1e-9, "{attributed}");
         assert_eq!(subtract_gpu_baseline(0.50, 0.0), 0.50, "zero baseline leaves sample intact");
+        assert_eq!(subtract_gpu_baseline(1.5, 0.0), 1.0, "clamps at the whole GPU");
+    }
+
+    #[test]
+    fn a_period_below_the_baseline_still_charges_a_fifth_of_the_raw_busy() {
+        // 10% raw against a 25% baseline would read 0% (free) and climb to the
+        // top level blindly; the floor keeps 20% of the raw fraction charged.
+        let floor = subtract_gpu_baseline(0.10, 0.25);
+        assert!((floor - 0.02).abs() < 1e-12, "{floor}");
+        // Exactly at 0.85 x baseline the subtraction gives 0: the floor decides.
+        let at = subtract_gpu_baseline(0.2125, 0.25);
+        assert!((at - 0.0425).abs() < 1e-12, "{at}");
+        // Above it, the subtraction wins once it exceeds the floor.
+        let above = subtract_gpu_baseline(0.40, 0.25);
+        assert!((above - 0.1875).abs() < 1e-12, "{above}");
+        assert_eq!(subtract_gpu_baseline(0.0, 0.25), 0.0, "an idle GPU stays idle");
+        // A scene costing 10% raw at 60 fps never looks free to the governor.
+        let per_fps = subtract_gpu_baseline(0.10, 0.25) / 60.0;
+        let a = affordable_fps(100.0, DEFAULT_BUDGET, Some(per_fps), DEFAULT_GPU_BUDGET);
+        assert!(a.gpu.is_finite(), "{a:?}");
     }
 
     #[test]
@@ -1588,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_ns_baseline_clamps_to_8pct_while_idle_residency_keeps_full_ambient() {
+    fn busy_ns_baseline_clamps_to_8pct_and_idle_residency_to_25pct() {
         let root = std::env::temp_dir().join(format!("ttfx-gov-base-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let agx_dir = root.join("agx");
@@ -1608,7 +1930,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             std::fs::write(&agx_writer, "busy_ns 500000000\n").unwrap();
         });
-        let agx_base = agx.calibrate_baseline(Duration::from_millis(40));
+        let agx_base = agx.calibrate_baseline(Duration::from_millis(40)).baseline;
         handle.join().unwrap();
         assert!(agx_base <= MAX_ACTIVE_GPU_BASELINE + 1e-9, "agx baseline {agx_base} exceeded 0.08");
         assert!((agx_base - MAX_ACTIVE_GPU_BASELINE).abs() < 1e-6, "expected clamp to 0.08, got {agx_base}");
@@ -1616,20 +1938,21 @@ mod tests {
         let attributed = subtract_gpu_baseline(0.20, agx.baseline);
         assert!(attributed > 0.12, "scene cost should remain visible: {attributed}");
 
-        // IdleResidency (Intel RC6): high ambient (~50% busy = ~50% idle) stays
-        // unclamped so Intel desktop ambient load is still subtracted.
+        // IdleResidency (Intel RC6): a desktop at rest is ~0.1% busy, so ~50%
+        // busy during calibration is start-up work and clamps to 25%.
         std::fs::write(&rc6_path, "1000\n").unwrap();
-        let mut rc6 = GpuSampler::new(GpuMeter::IdleResidency(rc6_path.clone()));
-        // Writing the same idle counter during a 40ms window reads ~100% busy (0 ms idle);
-        // writing +20ms idle after 40ms reads ~50% busy, well above 0.08.
+        let mut rc6 = GpuSampler::new(GpuMeter::IdleResidency(vec![rc6_path.clone()]));
+        // +20 ms idle over a window of at least 80 ms reads >= 75% busy.
         let rc6_writer = rc6_path.clone();
         let handle = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
             std::fs::write(&rc6_writer, "1020\n").unwrap();
         });
-        let rc6_base = rc6.calibrate_baseline(Duration::from_millis(40));
+        let cal = rc6.calibrate_baseline(Duration::from_millis(80));
         handle.join().unwrap();
-        assert!(rc6_base > 0.25, "Intel RC6 ambient baseline should not clamp to 0.08: {rc6_base}");
+        assert!(cal.raw.is_some_and(|raw| raw > MAX_IDLE_RESIDENCY_BASELINE), "{cal:?}");
+        assert_eq!(cal.baseline, MAX_IDLE_RESIDENCY_BASELINE, "Intel RC6 ambient baseline caps at 25%");
+        assert_eq!(rc6.baseline, MAX_IDLE_RESIDENCY_BASELINE);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1701,5 +2024,258 @@ mod tests {
         assert!(!GpuMeter::should_probe_nvml(&apple, false));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A temporary sysfs-like tree of plain files (no links), removed file by
+    /// file and then directory by directory, deepest first.
+    struct SysfsFixture {
+        root: PathBuf,
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl SysfsFixture {
+        fn new(tag: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("ttfx-gov-{tag}-{}", std::process::id()));
+            Self { root, files: Vec::new(), dirs: Vec::new() }
+        }
+
+        fn write(&mut self, rel: &str, text: &str) -> PathBuf {
+            let path = self.root.join(rel);
+            let mut dir = path.parent().map(Path::to_path_buf);
+            while let Some(d) = dir {
+                if !d.starts_with(&self.root) {
+                    break;
+                }
+                if !self.dirs.contains(&d) {
+                    self.dirs.push(d.clone());
+                }
+                dir = d.parent().map(Path::to_path_buf);
+            }
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            if !self.files.contains(&path) {
+                self.files.push(path.clone());
+            }
+            path
+        }
+    }
+
+    impl Drop for SysfsFixture {
+        fn drop(&mut self) {
+            for file in &self.files {
+                let _ = std::fs::remove_file(file);
+            }
+            self.dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            for dir in &self.dirs {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    fn idle_files(meter: &GpuMeter) -> &[PathBuf] {
+        match meter {
+            GpuMeter::IdleResidency(files) => files,
+            _ => panic!("not an idle-residency meter"),
+        }
+    }
+
+    #[test]
+    fn ivy_bridge_sums_a_frozen_rc6_with_an_advancing_rc6p() {
+        // mini (HD 4000): rc6 frozen at 1387, rc6p advancing ~1011 ms/s, rc6pp 0,
+        // with exact aliases in power/ and a media counter that must not count.
+        let mut fx = SysfsFixture::new("ivb");
+        let rc6 = fx.write("card0/gt/gt0/rc6_residency_ms", "1387\n");
+        let rc6p = fx.write("card0/gt/gt0/rc6p_residency_ms", "8007739\n");
+        let rc6pp = fx.write("card0/gt/gt0/rc6pp_residency_ms", "0\n");
+        fx.write("card0/gt/gt0/media_rc6_residency_ms", "999999\n");
+        fx.write("card0/power/rc6_residency_ms", "1387\n");
+        fx.write("card0/power/rc6p_residency_ms", "8007739\n");
+        fx.write("card0/power/rc6pp_residency_ms", "0\n");
+        let meter = GpuMeter::find(&fx.root).expect("an idle-residency meter");
+        assert_eq!(idle_files(&meter), [rc6.clone(), rc6p.clone(), rc6pp.clone()].as_slice());
+        assert_eq!(read_idle_sum(idle_files(&meter)), Some(1387.0 + 8_007_739.0), "gt/gt0 only, never doubled by power/");
+        let described = meter.describe();
+        assert!(described.ends_with("card0/gt/gt0/{rc6_residency_ms,rc6p_residency_ms,rc6pp_residency_ms}"), "{described}");
+
+        let mut sampler = GpuSampler::new(meter);
+        assert_eq!(sampler.idle_start, 8_009_126.0);
+        // One second later rc6p gained 900 ms of idle: 10% busy, the frozen
+        // rc6 contributing nothing and taking nothing away.
+        std::fs::write(&rc6p, "8008639\n").unwrap();
+        let idle = read_idle_sum(idle_files(&sampler.meter)).unwrap();
+        let busy = sampler.idle_busy(idle, 1000.0).expect("an advancing sum is a reading");
+        assert!((busy - 0.1).abs() < 1e-9, "{busy}");
+        assert!(sampler.ever_advanced);
+        // Through raw_take: +1011 ms in far less real time reads fully idle.
+        std::fs::write(&rc6p, "8009650\n").unwrap();
+        assert_eq!(sampler.raw_take(), Some(0.0));
+        // All or nothing: one unreadable sibling gives no reading at all.
+        std::fs::write(&rc6pp, "garbage\n").unwrap();
+        assert_eq!(read_idle_sum(idle_files(&sampler.meter)), None);
+        assert_eq!(sampler.raw_take(), None);
+    }
+
+    #[test]
+    fn idle_counters_come_from_one_directory_only() {
+        let mut fx = SysfsFixture::new("idle-dirs");
+        // Only power/ (older kernels): used.
+        let power_only = fx.write("a/power/rc6_residency_ms", "10\n");
+        assert_eq!(idle_residency_files(&fx.root.join("a")), Some(vec![power_only]));
+        // gt/gt0 present but unreadable: falls through to power/.
+        fx.write("b/gt/gt0/rc6_residency_ms", "nope\n");
+        let b_power = fx.write("b/power/rc6_residency_ms", "20\n");
+        assert_eq!(idle_residency_files(&fx.root.join("b")), Some(vec![b_power]));
+        // gt/gt0 readable: power/ is never added, even for a file gt/gt0 lacks.
+        let c_gt = fx.write("c/gt/gt0/rc6_residency_ms", "30\n");
+        fx.write("c/power/rc6p_residency_ms", "40\n");
+        assert_eq!(idle_residency_files(&fx.root.join("c")), Some(vec![c_gt]));
+        // Xe: gtidle idle_residency_ms.
+        let xe = fx.write("d/device/tile0/gt0/gtidle/idle_residency_ms", "50\n");
+        assert_eq!(idle_residency_files(&fx.root.join("d")), Some(vec![xe.clone()]));
+        assert_eq!(describe_files(std::slice::from_ref(&xe)), xe.display().to_string());
+        // The media engine alone is no meter.
+        fx.write("e/gt/gt0/media_rc6_residency_ms", "60\n");
+        assert_eq!(idle_residency_files(&fx.root.join("e")), None);
+    }
+
+    #[test]
+    fn a_frozen_idle_counter_never_reads_busy_and_retires_after_three_stalls() {
+        let mut fx = SysfsFixture::new("frozen");
+        let rc6 = fx.write("card0/gt/gt0/rc6_residency_ms", "1387\n");
+        let mut sampler = GpuSampler::new(GpuMeter::IdleResidency(vec![rc6]));
+        // Calibration over a frozen counter: no reading and no baseline. The
+        // old code read 100% busy here, kept it as the baseline and then
+        // charged every period a fake 1.0 - 0.85 = 15%.
+        let cal = sampler.calibrate_baseline(Duration::from_millis(20));
+        assert_eq!(cal, Calibration { raw: None, baseline: 0.0 });
+        assert_eq!(sampler.stalled, 0, "a 20 ms window is no stalled period");
+        assert_eq!(sampler.take(), None, "never a fake 15%");
+        // Short reads do not count as stalls; periods of a second or more do.
+        assert_eq!(sampler.idle_busy(1387.0, 999.0), None);
+        assert_eq!(sampler.stalled, 0);
+        for stall in 1..=IDLE_STALL_PERIODS {
+            assert!(!sampler.unproven());
+            assert_eq!(sampler.idle_busy(1387.0, 5000.0), None, "stall {stall}");
+            assert_eq!(sampler.stalled, stall);
+        }
+        assert!(sampler.unproven(), "retired after {IDLE_STALL_PERIODS} stalled periods");
+
+        // A counter that has advanced once is proven: standing still then
+        // means a GPU that really never idled, and it never retires.
+        let mut busy = GpuSampler::new(GpuMeter::IdleResidency(Vec::new()));
+        assert_eq!(busy.idle_busy(500.0, 1000.0), Some(0.5));
+        for _ in 0..5 {
+            assert_eq!(busy.idle_busy(500.0, 5000.0), Some(1.0));
+        }
+        assert!(!busy.unproven());
+        // Advancing clears a stall streak.
+        let mut late = GpuSampler::new(GpuMeter::IdleResidency(Vec::new()));
+        assert_eq!(late.idle_busy(0.0, 5000.0), None);
+        assert_eq!(late.idle_busy(0.0, 5000.0), None);
+        assert_eq!(late.stalled, 2);
+        assert_eq!(late.idle_busy(2500.0, 5000.0), Some(0.5));
+        assert_eq!(late.stalled, 0);
+        assert!(!late.unproven());
+    }
+
+    #[test]
+    fn a_backwards_idle_counter_rebases_instead_of_reading_busy() {
+        let mut sampler = GpuSampler::new(GpuMeter::IdleResidency(Vec::new()));
+        sampler.idle_start = 1000.0;
+        // Backwards before it ever advanced: no reading, no stall.
+        assert_eq!(sampler.idle_busy(400.0, 5000.0), None);
+        assert_eq!(sampler.idle_start, 400.0);
+        assert_eq!(sampler.stalled, 0);
+        assert_eq!(sampler.idle_busy(900.0, 1000.0), Some(0.5));
+        // A reset or wrap after it was proven: rebased, no reading (it would
+        // otherwise read as more than 100% busy).
+        assert_eq!(sampler.idle_busy(200.0, 1000.0), None);
+        assert_eq!(sampler.idle_start, 200.0);
+        assert!(sampler.ever_advanced);
+        assert_eq!(sampler.idle_busy(700.0, 1000.0), Some(0.5), "readings resume from the new base");
+    }
+
+    #[test]
+    fn an_ivy_bridge_hd4000_holds_the_15_fps_floor() {
+        // HD 4000: ~2.05% of the GPU per fps; a 30% budget affords 14.6 fps.
+        let a = affordable_fps(3000.0, DEFAULT_BUDGET, Some(0.0205), DEFAULT_GPU_BUDGET);
+        assert!((a.gpu - 14.634).abs() < 0.01, "{a:?}");
+        assert_eq!(pick_level(60.0, a, 60.0), 15.0, "a stale 60 drops straight to the floor");
+        assert_eq!(pick_level(24.0, a, 60.0), 20.0, "within half: one level at a time");
+        assert_eq!(pick_level(20.0, a, 60.0), 15.0);
+        assert_eq!(pick_level(15.0, a, 60.0), 15.0, "holds, and 20 would need 23 affordable");
+        assert_eq!(LEVELS[0], 15.0);
+        assert_eq!(snap_level_for_top(10.0, 60.0), 15.0);
+        // The old floor still holds an old laptop that affords ~21 fps.
+        let mbp = affordable_fps(2000.0, 0.08, Some(0.014), 0.30);
+        assert_eq!(pick_level(20.0, mbp, 60.0), 20.0);
+    }
+
+    #[test]
+    fn battery_keeps_its_20_fps_contract_above_the_new_floor() {
+        assert_eq!(BATTERY_FPS, 20.0);
+        assert!(LEVELS.contains(&BATTERY_FPS));
+        assert!(BATTERY_FPS > LEVELS[0]);
+    }
+
+    #[test]
+    fn far_over_budget_drops_straight_to_what_it_affords() {
+        let cpu = |fps: f64| Affordable { cpu: fps, gpu: f64::INFINITY };
+        assert_eq!(pick_level(60.0, cpu(25.0), 60.0), 24.0);
+        assert_eq!(pick_level(60.0, cpu(29.9), 60.0), 24.0);
+        assert_eq!(pick_level(60.0, cpu(30.0), 60.0), 40.0, "half or more: one level");
+        assert_eq!(pick_level(144.0, cpu(50.0), 144.0), 40.0);
+        // On 120 Hz the jump never lands on 90.
+        assert_eq!(pick_level(120.0, cpu(59.0), 120.0), 40.0);
+        assert_eq!(pick_level(120.0, Affordable { cpu: f64::INFINITY, gpu: 45.0 }, 120.0), 40.0, "the GPU counts too");
+        assert_eq!(pick_level(40.0, cpu(1.0), 60.0), 15.0, "never below the floor");
+        assert_eq!(pick_level(15.0, cpu(1.0), 60.0), 15.0);
+    }
+
+    fn counts(ticks: u64, presents: u64, changes: u64, resolved: u64) -> FrameCounts {
+        FrameCounts { ticks, presents, changes, resolved }
+    }
+
+    #[test]
+    fn presentation_falling_behind_an_animated_scene_is_saturation() {
+        // 60 fps over 5 s: 85% is 255 frames.
+        assert!(presentation_saturated(60.0, 5.0, counts(300, 200, 298, 200)));
+        assert!(!presentation_saturated(60.0, 5.0, counts(300, 290, 298, 290)), "keeping up");
+        // A settled sand clock: the producer ticks at the cap, but its frames
+        // do not change and are never swapped.
+        assert!(!presentation_saturated(60.0, 5.0, counts(300, 3, 0, 3)));
+        assert!(!presentation_saturated(60.0, 5.0, counts(300, 3, 3, 3)));
+        // Changes under opaque windows are skipped, not fallen behind.
+        assert!(!presentation_saturated(60.0, 5.0, counts(300, 40, 298, 290)));
+        // A producer below the cap is the CPU budget's business.
+        assert!(!presentation_saturated(60.0, 5.0, counts(200, 150, 200, 150)));
+        // No Wayland layer: nothing presented, nothing judged.
+        assert!(!presentation_saturated(60.0, 5.0, counts(300, 0, 0, 0)));
+        assert!(!presentation_saturated(60.0, 0.0, counts(300, 200, 298, 200)));
+        // Where it steps to: what was served, and at least one level down.
+        assert_eq!(saturation_level(60.0, 45.0, 60.0), 40.0);
+        assert_eq!(saturation_level(60.0, 55.0, 60.0), 40.0);
+        assert_eq!(saturation_level(60.0, 22.0, 60.0), 20.0);
+        assert_eq!(saturation_level(24.0, 10.0, 60.0), 15.0);
+        assert_eq!(saturation_level(120.0, 100.0, 120.0), 60.0, "never 90 on 120 Hz");
+        assert_eq!(saturation_level(15.0, 5.0, 60.0), 15.0, "the floor");
+    }
+
+    #[test]
+    fn gpu_cost_is_divided_by_presented_frames_when_there_are_enough() {
+        assert_eq!(gpu_frames(counts(300, 150, 150, 150), 40), 150);
+        assert_eq!(gpu_frames(counts(300, 5, 5, 5), 40), 300, "a settled scene falls back to ticks");
+        assert_eq!(gpu_frames(counts(300, 0, 0, 0), 40), 300, "no Wayland layer");
+        assert_eq!(gpu_frames(counts(0, 0, 0, 0), 0), 0);
+        // Counters that went backwards read as no frames.
+        assert_eq!(counts(10, 10, 10, 10).since(counts(20, 5, 30, 1)), counts(0, 5, 0, 9));
+        // The Wayland layer's hooks feed the snapshot.
+        let before = FrameCounts::now();
+        note_present();
+        note_content_change();
+        note_resolved();
+        let d = FrameCounts::now().since(before);
+        assert!(d.presents >= 1 && d.changes >= 1 && d.resolved >= 1, "{d:?}");
     }
 }

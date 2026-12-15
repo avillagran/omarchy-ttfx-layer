@@ -643,6 +643,13 @@ pub fn run(
                         gpu_scene = incoming;
                         dirty = true;
                     }
+                    // Demand for the fps governor's presentation check: only
+                    // frames that change what shows. A settled scene (a sand
+                    // clock at rest) publishes unchanged frames that are never
+                    // swapped, and must not read as a saturated GPU.
+                    if update.redraw || (update.new_frame && scene_changed) {
+                        crate::fps_governor::note_content_change();
+                    }
                     if let Some(s) = stats.as_mut() {
                         s.consume_us += tc.elapsed().as_micros();
                     }
@@ -726,11 +733,15 @@ pub fn run(
                         // Opaque windows cover the whole output: nothing to draw
                         // or present until some of it shows again.
                         dirty = false;
+                        crate::fps_governor::note_resolved();
                         if let Some(s) = stats.as_mut() {
                             s.culled += 1;
                         }
                     } else if let Some(pipeline) = pipeline.as_mut() {
                         dirty = false;
+                        // Settled here, by a swap or by skipping one when
+                        // nothing that shows changed.
+                        crate::fps_governor::note_resolved();
                         grid.set_size(buffer.0, buffer.1, scale as f64);
                         if show_fps {
                             let need_rebuild = counter_key
@@ -947,6 +958,7 @@ pub fn run(
                                 if !egl.swap(report, buffer.1, &mut flat_buf) {
                                     bail!("eglSwapBuffers failed: {:#x}", eglGetError());
                                 }
+                                crate::fps_governor::note_present();
                                 if warmup_draws < 2 {
                                     warmup_draws += 1;
                                     if warmup_draws == 2 {
