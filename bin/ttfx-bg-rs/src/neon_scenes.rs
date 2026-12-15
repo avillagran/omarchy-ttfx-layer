@@ -1595,6 +1595,7 @@ fn recip4_exact(v: [f32; 4]) -> [f32; 4] {
         [1. / v[0], 1. / v[1], 1. / v[2], 1. / v[3]]
     }
 }
+/// Exact IEEE-754 `(nx / z, ny / z)` via a single packed SIMD divide instruction.
 #[inline]
 fn div2_by_z(nx: f32, ny: f32, z: f32) -> (f32, f32) {
     #[cfg(target_arch = "x86_64")]

@@ -17,15 +17,16 @@ The effects run in-process on the vendored `ttfx` engine (`ttfx-src/`; on
 x86-64 its NASM tiers are assembled when NASM is present). Glyphs come from
 Pango and are cached, drawing goes through EGL and OpenGL ES, and only the
 damaged region is presented. `--fps auto` picks the frame-rate ceiling from the
-measured CPU cost of the effect, between 20 fps and the display's refresh
+measured CPU cost of the effect, between 15 fps and the display's refresh
 rate, and keeps the GPU within budget where it can measure it (Intel RC6,
 AMD `gpu_busy_percent`, Apple Silicon `agx_stats` under Asahi, NVIDIA through
-NVML when its library is installed). Interactive scenes drop to 30 fps while
-windows cover their output (tiled ones, or floating ones leaving under 10% on
-show), while the cursor is over an application window, or after 8 seconds with
-the cursor still and no sound, and come back at once when the cursor moves or a
-note plays over bare desktop (`TTFX_BG_REST_FPS` sets that rate, 0 turns it
-off; a fixed `--fps` rests the same way). With the `omarchy-hyprland-ambient`
+NVML when its library is installed). Interactive scenes drop to 15 fps while
+windows cover their output or while the cursor is over an application window
+(and to 6 fps when less than 20% of the output is unoccluded), or after 8
+seconds with the cursor still and no sound, and come back at once when the
+cursor moves or a note plays over bare desktop (`TTFX_BG_REST_FPS` or
+`OMARCHY_AMBIENT_SETTING_REST_FPS` sets that rate, 0 turns it off; a fixed
+`--fps` rests the same way). With the `omarchy-hyprland-ambient`
 plugin loaded, cells under opaque windows are neither shaded, drawn nor
 reported to the compositor, and a fully covered output presents nothing;
 without it the whole output is treated as visible.

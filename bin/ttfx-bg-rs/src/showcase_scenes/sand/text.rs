@@ -17,7 +17,8 @@ type Color = (u8, u8, u8);
 pub(super) fn round_i32(v: f32) -> i32 {
     let i = v as i32;
     let r = v - i as f32;
-    i + i32::from(r >= 0.5) - i32::from(r <= -0.5)
+    i.saturating_add(i32::from(r >= 0.5))
+        .saturating_sub(i32::from(r <= -0.5))
 }
 
 pub(super) struct Grain {

@@ -1193,7 +1193,7 @@ impl Play for Excavation {
                         let bed_hit = if sc.bed_glyph != 0 {
                             let edge = if sc.bed_owner == TABLET { 0.75 } else { 0.6 };
                             if d < edge {
-                                let vis = ((edge - d) * 2.5).min(1.);
+                                let vis = ((edge - d) / 0.4).min(1.);
                                 if g < vis * 1.3 {
                                     Some((
                                         ids.bed[sc.bed_glyph as usize],

@@ -496,15 +496,26 @@ pub struct Rest {
 }
 impl Rest {
     pub fn new() -> Self {
-        let (fps, low_vis_fps) = match std::env::var("TTFX_BG_REST_FPS").ok().as_deref().map(str::trim) {
+        let raw = std::env::var("TTFX_BG_REST_FPS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OMARCHY_AMBIENT_SETTING_REST_FPS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let (fps, low_vis_fps) = Self::parse_rest_fps(raw.as_deref());
+        Self::with_low_vis(fps, low_vis_fps, Instant::now())
+    }
+    fn parse_rest_fps(raw: Option<&str>) -> (Option<f64>, Option<f64>) {
+        match raw.map(str::trim) {
             Some("0" | "off") => (None, None),
             Some(v) => match v.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 1.0) {
                 Some(custom) => (Some(custom), Some(custom)),
                 None => (Some(REST_FPS), Some(LOW_VIS_REST_FPS)),
             },
             None => (Some(REST_FPS), Some(LOW_VIS_REST_FPS)),
-        };
-        Self::with_low_vis(fps, low_vis_fps, Instant::now())
+        }
     }
     #[cfg(test)]
     fn with(fps: Option<f64>, now: Instant) -> Self {
@@ -2315,5 +2326,14 @@ mod tests {
         note_resolved();
         let d = FrameCounts::now().since(before);
         assert!(d.presents >= 1 && d.changes >= 1 && d.resolved >= 1, "{d:?}");
+    }
+
+    #[test]
+    fn rest_fps_parses_off_custom_and_default_values() {
+        assert_eq!(Rest::parse_rest_fps(None), (Some(REST_FPS), Some(LOW_VIS_REST_FPS)));
+        assert_eq!(Rest::parse_rest_fps(Some("0")), (None, None));
+        assert_eq!(Rest::parse_rest_fps(Some(" off ")), (None, None));
+        assert_eq!(Rest::parse_rest_fps(Some("24")), (Some(24.0), Some(24.0)));
+        assert_eq!(Rest::parse_rest_fps(Some("bogus")), (Some(REST_FPS), Some(LOW_VIS_REST_FPS)));
     }
 }
