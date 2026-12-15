@@ -845,6 +845,11 @@ pub fn run(
                                     crate::gpu_grid::coalesce_rects(&mut report_buf, max.max(max_report));
                                 }
                             }
+                            // Unrestricted rectangles that cover nearly all of the
+                            // surface save the compositor nothing: report it whole.
+                            if has_report && shown.is_none() && covers_nearly_all(&report_buf, buffer) {
+                                has_report = false;
+                            }
                             // Nothing that shows changed: no draw, no swap. The
                             // back buffers stay as they were, and the history
                             // with them; revealing what changed meanwhile bumps
@@ -985,8 +990,9 @@ pub fn run(
                                         *sum += d.as_micros();
                                     }
                                     let surface_area = buffer.0 as i64 * buffer.1 as i64;
+                                    // Overlapping rectangles count once, so `area` never passes 100%.
                                     let (sent, area) = report.map_or((1, surface_area), |r| {
-                                        (r.len(), r.iter().copied().map(crate::gpu_grid::rect_area).sum())
+                                        (r.len(), crate::gpu_grid::rects_union_area(r).min(surface_area))
                                     });
                                     s.frames += 1;
                                     s.clip_rects += clip_rects;
@@ -1163,6 +1169,13 @@ fn restrict_into(
     }
 }
 
+/// Whether `rects` cover at least 90% of a `surface`-sized buffer, counting
+/// overlaps once: past that, partial damage only costs the compositor work.
+fn covers_nearly_all(rects: &[[i32; 4]], surface: (i32, i32)) -> bool {
+    let area = surface.0.max(0) as i64 * surface.1.max(0) as i64;
+    !rects.is_empty() && crate::gpu_grid::rects_union_area(rects) * 10 >= area * 9
+}
+
 /// Intersecting up to 8 damage rectangles with up to 8 visible rectangles can
 /// emit up to 64 fragments. Coalesce back to `max_rects` so a frame never fans
 /// out into dozens of scissored draw calls; if the visible region itself has
@@ -1174,8 +1187,8 @@ fn cap_clip_rects(clip_buf: &mut Vec<[i32; 4]>, shown: Option<&[[i32; 4]]>, max_
     crate::gpu_grid::coalesce_rects(clip_buf, max_rects);
     if let Some(vis) = shown {
         if vis.len() <= max_rects {
-            let clip_area: i64 = clip_buf.iter().copied().map(crate::gpu_grid::rect_area).sum();
-            let vis_area: i64 = vis.iter().copied().map(crate::gpu_grid::rect_area).sum();
+            let clip_area = crate::gpu_grid::rects_union_area(clip_buf);
+            let vis_area = crate::gpu_grid::rects_union_area(vis);
             if vis_area < clip_area {
                 clip_buf.clear();
                 clip_buf.extend_from_slice(vis);
@@ -1351,6 +1364,18 @@ mod cull_tests {
         assert_eq!(damage.len(), 64);
         cap_clip_rects(&mut damage, Some(&shown), 8);
         assert!(damage.len() <= 8, "capped at 8 draws, got {}", damage.len());
+    }
+
+    #[test]
+    fn nearly_full_damage_counts_overlaps_once() {
+        let surface = (1000, 500);
+        assert!(!covers_nearly_all(&[], surface));
+        assert!(covers_nearly_all(&[[0, 0, 1000, 500]], surface));
+        assert!(covers_nearly_all(&[[0, 0, 1000, 250], [0, 200, 1000, 250]], surface), "exactly 90%");
+        // Summed, these pass the surface (120%); their union is only 60%.
+        let overlapping = [[0, 0, 600, 500], [0, 0, 600, 500]];
+        assert!(!covers_nearly_all(&overlapping, surface));
+        assert!(!covers_nearly_all(&[[0, 0, 1000, 449]], surface));
     }
 }
 

@@ -175,7 +175,83 @@ pub fn coalesce_rects(rects: &mut Vec<[i32; 4]>, max: usize) {
         let merged = rect_union(rects[i], rects[j]);
         rects.swap_remove(j);
         rects[i] = merged;
+        // A bounding box can swallow other rectangles whole: drop them now,
+        // so the result never repeats damage it already covers.
+        let (mut k, mut keep) = (0, i);
+        while k < rects.len() {
+            if k != keep && rect_contains(merged, rects[k]) {
+                rects.swap_remove(k);
+                if keep == rects.len() {
+                    keep = k;
+                }
+            } else {
+                k += 1;
+            }
+        }
     }
+}
+
+/// Whether `outer` covers every pixel of `inner` (both `[x, y, w, h]`).
+fn rect_contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
+    inner[0] >= outer[0]
+        && inner[1] >= outer[1]
+        && inner[0] + inner[2] <= outer[0] + outer[2]
+        && inner[1] + inner[3] <= outer[1] + outer[3]
+}
+
+/// Up to this many rectangles get an exact union area.
+const UNION_EXACT_LIMIT: usize = 16;
+
+/// Pixels covered by the union of `[x, y, w, h]` rectangles, counting overlaps
+/// once. Exact (coordinate compression on the stack) for up to 16 rectangles;
+/// past that, the summed area capped at the bounding box, which is still never
+/// more than the pixels a draw or a compositor repaint can touch.
+pub fn rects_union_area(rects: &[[i32; 4]]) -> i64 {
+    let mut n = 0;
+    let mut live = [[0i32; 4]; UNION_EXACT_LIMIT];
+    for r in rects.iter().filter(|r| r[2] > 0 && r[3] > 0) {
+        if n == UNION_EXACT_LIMIT {
+            let bounds = rects.iter().copied().filter(|r| r[2] > 0 && r[3] > 0).reduce(rect_union).unwrap();
+            let sum: i64 = rects.iter().filter(|r| r[2] > 0 && r[3] > 0).copied().map(rect_area).sum();
+            return sum.min(rect_area(bounds));
+        }
+        live[n] = *r;
+        n += 1;
+    }
+    let live = &live[..n];
+    let mut xs = [0i32; 2 * UNION_EXACT_LIMIT];
+    for (k, r) in live.iter().enumerate() {
+        xs[2 * k] = r[0];
+        xs[2 * k + 1] = r[0] + r[2];
+    }
+    let xs = &mut xs[..2 * n];
+    xs.sort_unstable();
+    let mut area = 0i64;
+    for x in xs.windows(2) {
+        let (x0, x1) = (x[0], x[1]);
+        if x0 == x1 {
+            continue;
+        }
+        // Vertical spans of the rectangles crossing this column strip.
+        let mut spans = [(0i32, 0i32); UNION_EXACT_LIMIT];
+        let mut m = 0;
+        for r in live.iter().filter(|r| r[0] <= x0 && r[0] + r[2] >= x1) {
+            spans[m] = (r[1], r[1] + r[3]);
+            m += 1;
+        }
+        let spans = &mut spans[..m];
+        spans.sort_unstable();
+        let (mut covered, mut end) = (0i64, i32::MIN);
+        for &(y0, y1) in spans.iter() {
+            let start = y0.max(end);
+            if y1 > start {
+                covered += (y1 - start) as i64;
+            }
+            end = end.max(y1);
+        }
+        area += covered * (x1 - x0) as i64;
+    }
+    area
 }
 
 /// Up to this many rectangles are merged by the exact pairwise search.
@@ -360,7 +436,10 @@ impl GpuGrid {
         self.height = height;
         self.cell_w = ((width as f64 / self.cols as f64).ceil() as i32).max(1);
         self.cell_h = ((height as f64 / self.rows as f64).ceil() as i32).max(1);
-        self.atlas_cols = (MAX_ATLAS_PX / self.cell_w).clamp(1, MAX_ATLAS_COLS);
+        // A power of two, so the cell shader finds a slot's tile with a shift
+        // and a mask instead of an integer divide on every glyph pixel.
+        let fit = (MAX_ATLAS_PX / self.cell_w).clamp(1, MAX_ATLAS_COLS);
+        self.atlas_cols = 1 << (i32::BITS - 1 - fit.leading_zeros());
         self.atlas_rows = (MAX_ATLAS_PX / self.cell_h).clamp(1, MAX_ATLAS_COLS);
         self.font_size = self.font_size.max(1.0);
         self.device_font = self.font_size * scale.max(1.0);
@@ -373,6 +452,12 @@ impl GpuGrid {
     /// means the whole surface.
     pub fn damage(&mut self) -> Option<Vec<[i32; 4]>> {
         self.damage_tiles().map(|tiles| self.tiles_to_rects(&tiles))
+    }
+
+    /// log2 of `atlas_cols`, which `set_size` keeps a power of two.
+    fn atlas_shift(&self) -> i32 {
+        debug_assert!(self.atlas_cols > 0 && self.atlas_cols & (self.atlas_cols - 1) == 0, "atlas columns {}", self.atlas_cols);
+        self.atlas_cols.trailing_zeros() as i32
     }
 
     /// Foreground and background planes as the next upload would send them.
@@ -1324,7 +1409,7 @@ pub struct GpuPipeline {
     u_size: i32,
     u_grid: i32,
     u_cell: i32,
-    u_atlas_cols: i32,
+    u_atlas_shift: i32,
     u_opaque: i32,
     u_bg_used: i32,
     /// Cached uniform values for `self.program` to skip redundant `glUniform*` calls.
@@ -1385,7 +1470,7 @@ struct Pass1Target {
     c_size: i32,
     c_grid: i32,
     c_cell: i32,
-    c_atlas_cols: i32,
+    c_atlas_shift: i32,
     c_opaque: i32,
     c_bg_used: i32,
     c_hbounds: i32,
@@ -1432,6 +1517,8 @@ struct CanyonProg {
 struct NeonAvenueProg {
     program: u32,
     lots_tex: u32,
+    /// Allocated `lots_tex` storage; frames upload into it with `TexSubImage2D`.
+    lots_cap: (i32, i32),
     u_cols: i32,
     u_rows: i32,
     u_near: i32,
@@ -1456,6 +1543,9 @@ struct AbyssProg {
     rock_program: u32,
     shafts_tex: u32,
     rocks_tex: u32,
+    /// Allocated `shafts_tex` / `rocks_tex` storage (grown, never per frame).
+    shafts_cap: (i32, i32),
+    rocks_cap: (i32, i32),
     sh_bg_used: i32,
     sh_depth_scale: i32,
     sh_top: i32,
@@ -1502,7 +1592,7 @@ uniform sampler2D u_atlas;
 uniform vec2 u_size;
 uniform vec2 u_grid;
 uniform vec2 u_cell;
-uniform int u_atlas_cols;
+uniform int u_atlas_shift;
 uniform int u_opaque;
 uniform int u_bg_used;
 out vec4 frag;
@@ -1528,7 +1618,8 @@ void main() {
     float a = 0.0;
     ivec2 cs = ivec2(u_cell);
     if (slot > 0 && local.x < cs.x && local.y < cs.y) {
-        ivec2 s = ivec2(slot % u_atlas_cols, slot / u_atlas_cols);
+        // `u_atlas_shift` is log2 of the power-of-two atlas column count.
+        ivec2 s = ivec2(slot & ((1 << u_atlas_shift) - 1), slot >> u_atlas_shift);
         a = texelFetch(u_atlas, s * cs + local, 0).r;
     }
     frag = vec4(fg.rgb * a + base * base_a * (1.0 - a), a + base_a * (1.0 - a));
@@ -1631,7 +1722,7 @@ impl Pass1Target {
             c_size: u("u_size"),
             c_grid: u("u_grid"),
             c_cell: u("u_cell"),
-            c_atlas_cols: u("u_atlas_cols"),
+            c_atlas_shift: u("u_atlas_shift"),
             c_opaque: u("u_opaque"),
             c_bg_used: u("u_bg_used"),
             c_hbounds: u("u_hbounds"),
@@ -1868,6 +1959,7 @@ impl NeonAvenueProg {
         Ok(Self {
             program,
             lots_tex,
+            lots_cap: (0, 0),
             u_cols: u("u_cols"),
             u_rows: u("u_rows"),
             u_near: u("u_near"),
@@ -1937,6 +2029,8 @@ impl AbyssProg {
             rock_program,
             shafts_tex,
             rocks_tex,
+            shafts_cap: (0, 0),
+            rocks_cap: (0, 0),
             sh_bg_used: ush("u_bg_used"),
             sh_depth_scale: ush("u_depth_scale"),
             sh_top: ush("u_top"),
@@ -2034,6 +2128,24 @@ unsafe fn viewport_is(width: i32, height: i32, known_vp: Option<[i32; 4]>) -> bo
         }
     };
     v == [0, 0, width, height]
+}
+
+/// Upload `w x h` texels of `format`/`FLOAT` to the bound 2D texture, keeping
+/// its storage: `TexImage2D` runs only when the frame outgrows `cap` (Mesa
+/// crocus and AGX otherwise reallocate a buffer object on every frame). Widths
+/// grow to a power of two up to 2048, the GLES 3.0 minimum texture size, and
+/// exactly past it. Every shader reads these with `texelFetch` at indices
+/// inside the uploaded `w x h`, so texels past it are never sampled.
+unsafe fn upload_float_texels(cap: &mut (i32, i32), internal: u32, format: u32, w: i32, h: i32, data: *const c_void) {
+    if w > cap.0 || h > cap.1 {
+        let grow = |need: i32, have: i32| {
+            let need = need.max(have).max(1);
+            if need <= 2048 { (need as u32).next_power_of_two() as i32 } else { need }
+        };
+        *cap = (grow(w, cap.0), grow(h, cap.1));
+        gl::TexImage2D(gl::TEXTURE_2D, 0, internal as i32, cap.0, cap.1, 0, format, gl::FLOAT, std::ptr::null());
+    }
+    gl::TexSubImage2D(gl::TEXTURE_2D, 0, 0, 0, w, h, format, gl::FLOAT, data);
 }
 
 unsafe fn new_texture() -> u32 {
@@ -2137,7 +2249,7 @@ impl GpuPipeline {
             u_size: loc("u_size"),
             u_grid: loc("u_grid"),
             u_cell: loc("u_cell"),
-            u_atlas_cols: loc("u_atlas_cols"),
+            u_atlas_shift: loc("u_atlas_shift"),
             u_opaque: loc("u_opaque"),
             u_bg_used: loc("u_bg_used"),
             cached_uniforms: None,
@@ -2517,7 +2629,7 @@ impl GpuPipeline {
                     gl::Uniform2f(self.u_cell, grid.cell_w as f32, grid.cell_h as f32);
                 }
                 if prev.is_none_or(|p| p.3 != want_uniforms.3) {
-                    gl::Uniform1i(self.u_atlas_cols, grid.atlas_cols);
+                    gl::Uniform1i(self.u_atlas_shift, grid.atlas_shift());
                 }
                 if prev.is_none_or(|p| p.4 != want_uniforms.4) {
                     gl::Uniform1i(self.u_opaque, opaque as i32);
@@ -2650,6 +2762,17 @@ impl GpuPipeline {
                 }
             }
         }
+        // One scissor box around every region: cell meshes are drawn once
+        // under it instead of once per region (the clear and depth test give
+        // each shown cell the same result either way; cells between regions
+        // are shaded but never composited, since Pass 2 keeps to `clip`).
+        let union = regions[..count].iter().copied().reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+        let union_cells = union.map_or(0, |u| ((u[2] - u[0]) * (u[3] - u[1])) as u64);
+        let scissor_union = || {
+            if let Some(u) = union {
+                gl::Scissor(u[0] as i32, u[1] as i32, (u[2] - u[0]) as i32, (u[3] - u[1]) as i32);
+            }
+        };
         let ProgState::Ready(pass1) = &mut self.pass1 else { return };
         let need_depth = !matches!(frame, GpuSceneFrame::Horizon(_));
         if count > 0 {
@@ -2739,21 +2862,18 @@ impl GpuPipeline {
                                 self.last_horizon_cells = (cols * rows) as u64;
                             } else {
                                 gl::Enable(gl::SCISSOR_TEST);
-                                for r in &regions[..count] {
-                                    gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
-                                    gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-                                    mesh.draw_bound(cf.verts.len(), cf.indices.len());
-                                    self.last_horizon_cells += ((r[2] - r[0]) * (r[3] - r[1])) as u64;
-                                }
+                                scissor_union();
+                                gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+                                mesh.draw_bound(cf.verts.len(), cf.indices.len());
+                                self.last_horizon_cells = union_cells;
                                 gl::Disable(gl::SCISSOR_TEST);
-                                self.last_horizon_cells = self.last_horizon_cells.min((cols * rows) as u64);
                             }
                             invalidate_depth_fb(self.gles);
                             gl::Disable(gl::DEPTH_TEST);
                         }
                     }
                     GpuSceneFrame::NeonAvenue(nf) => {
-                        if let (ProgState::Ready(np), Some(mesh)) = (&self.neon_prog, self.mesh.as_ref()) {
+                        if let (ProgState::Ready(np), Some(mesh)) = (&mut self.neon_prog, self.mesh.as_ref()) {
                             gl::Enable(gl::DEPTH_TEST);
                             gl::DepthFunc(gl::LESS);
                             gl::DepthMask(gl::TRUE);
@@ -2763,24 +2883,16 @@ impl GpuPipeline {
                             clear_depth_one(self.gles);
                             gl::ActiveTexture(gl::TEXTURE4);
                             gl::BindTexture(gl::TEXTURE_2D, np.lots_tex);
-                            let lot_w = (nf.lot_count as i32).max(1);
                             let dummy_lots = [0.0f32; 8];
-                            let lot_ptr = if nf.lot_count > 0 && nf.lot_texels.len() >= (lot_w as usize) * 8 {
-                                nf.lot_texels.as_ptr()
+                            // The 1x2 zero block stands in when no (or a short) lot table came:
+                            // never read `lot_count` texels out of an 8-float buffer.
+                            let (lot_w, lot_ptr) = if nf.lot_count > 0 && nf.lot_texels.len() >= nf.lot_count as usize * 8 {
+                                (nf.lot_count as i32, nf.lot_texels.as_ptr())
                             } else {
-                                dummy_lots.as_ptr()
+                                (1, dummy_lots.as_ptr())
                             };
-                            gl::TexImage2D(
-                                gl::TEXTURE_2D,
-                                0,
-                                gl::RGBA32F as i32,
-                                lot_w,
-                                2,
-                                0,
-                                gl::RGBA,
-                                gl::FLOAT,
-                                lot_ptr as *const c_void,
-                            );
+                            // Row 0 then row 1, each `lot_w` texels: a tightly packed `lot_w x 2` block.
+                            upload_float_texels(&mut np.lots_cap, gl::RGBA32F, gl::RGBA, lot_w, 2, lot_ptr as *const c_void);
                             gl::UseProgram(np.program);
                             gl::Uniform1f(np.u_cols, cols as f32);
                             gl::Uniform1f(np.u_rows, rows as f32);
@@ -2807,21 +2919,18 @@ impl GpuPipeline {
                                 self.last_horizon_cells = (cols * rows) as u64;
                             } else {
                                 gl::Enable(gl::SCISSOR_TEST);
-                                for r in &regions[..count] {
-                                    gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
-                                    gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-                                    mesh.draw_bound(nf.verts.len(), nf.indices.len());
-                                    self.last_horizon_cells += ((r[2] - r[0]) * (r[3] - r[1])) as u64;
-                                }
+                                scissor_union();
+                                gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+                                mesh.draw_bound(nf.verts.len(), nf.indices.len());
+                                self.last_horizon_cells = union_cells;
                                 gl::Disable(gl::SCISSOR_TEST);
-                                self.last_horizon_cells = self.last_horizon_cells.min((cols * rows) as u64);
                             }
                             invalidate_depth_fb(self.gles);
                             gl::Disable(gl::DEPTH_TEST);
                         }
                     }
                     GpuSceneFrame::Abyss(af) => {
-                        if let (ProgState::Ready(ap), Some(mesh)) = (&self.abyss_prog, self.mesh.as_ref()) {
+                        if let (ProgState::Ready(ap), Some(mesh)) = (&mut self.abyss_prog, self.mesh.as_ref()) {
                             gl::DepthMask(gl::TRUE);
                             gl::Disable(gl::CULL_FACE);
                             gl::Disable(gl::BLEND);
@@ -2831,13 +2940,12 @@ impl GpuPipeline {
                                 gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
                                 self.last_horizon_cells = (cols * rows) as u64;
                             } else {
+                                // Clear, sand and rocks share one union scissor, so
+                                // colour and depth stay consistent across regions.
                                 gl::Enable(gl::SCISSOR_TEST);
-                                for r in &regions[..count] {
-                                    gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
-                                    gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-                                    self.last_horizon_cells += ((r[2] - r[0]) * (r[3] - r[1])) as u64;
-                                }
-                                self.last_horizon_cells = self.last_horizon_cells.min((cols * rows) as u64);
+                                scissor_union();
+                                gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+                                self.last_horizon_cells = union_cells;
                             }
 
                             let has_shafts = af.shaft_top > 0 && af.shaft_columns.len() >= 2;
@@ -2852,15 +2960,12 @@ impl GpuPipeline {
                                 gl::DepthMask(gl::FALSE);
                                 gl::ActiveTexture(gl::TEXTURE4);
                                 gl::BindTexture(gl::TEXTURE_2D, ap.shafts_tex);
-                                gl::TexImage2D(
-                                    gl::TEXTURE_2D,
-                                    0,
-                                    gl::R32F as i32,
+                                upload_float_texels(
+                                    &mut ap.shafts_cap,
+                                    gl::R32F,
+                                    gl::RED,
                                     af.shaft_columns.len() as i32,
                                     1,
-                                    0,
-                                    gl::RED,
-                                    gl::FLOAT,
                                     af.shaft_columns.as_ptr() as *const c_void,
                                 );
                                 gl::BindVertexArray(self.vao);
@@ -2880,6 +2985,8 @@ impl GpuPipeline {
                                     gl::DrawArrays(gl::TRIANGLES, 0, 3);
                                     gl::Disable(gl::SCISSOR_TEST);
                                 } else {
+                                    // Shafts stay per region: a costly fragment on a
+                                    // 3-vertex triangle, so only shown cells pay it.
                                     let top_u = (af.shaft_top as usize).min(rows as usize);
                                     for r in &regions[..count] {
                                         let y1 = r[3].min(top_u);
@@ -2888,6 +2995,7 @@ impl GpuPipeline {
                                             gl::DrawArrays(gl::TRIANGLES, 0, 3);
                                         }
                                     }
+                                    scissor_union();
                                 }
                             }
 
@@ -2907,29 +3015,19 @@ impl GpuPipeline {
                                 gl::Uniform1f(ap.sa_near, af.near);
                                 gl::Uniform1i(ap.sa_bg_used, bg_active as i32);
                                 gl::Uniform1f(ap.sa_depth_scale, af.depth_scale);
-                                if clip.is_none() {
-                                    gl::DrawElements(gl::TRIANGLES, af.sand_index_count as i32, gl::UNSIGNED_INT, std::ptr::null());
-                                } else {
-                                    for r in &regions[..count] {
-                                        gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
-                                        gl::DrawElements(gl::TRIANGLES, af.sand_index_count as i32, gl::UNSIGNED_INT, std::ptr::null());
-                                    }
-                                }
+                                gl::DrawElements(gl::TRIANGLES, af.sand_index_count as i32, gl::UNSIGNED_INT, std::ptr::null());
                             }
 
                             // Pass 1c — Ray-traced boulder sphere impostors (writes gl_FragDepth).
                             if has_rocks {
                                 gl::ActiveTexture(gl::TEXTURE5);
                                 gl::BindTexture(gl::TEXTURE_2D, ap.rocks_tex);
-                                gl::TexImage2D(
-                                    gl::TEXTURE_2D,
-                                    0,
-                                    gl::RGBA32F as i32,
+                                upload_float_texels(
+                                    &mut ap.rocks_cap,
+                                    gl::RGBA32F,
+                                    gl::RGBA,
                                     rock_count as i32,
                                     1,
-                                    0,
-                                    gl::RGBA,
-                                    gl::FLOAT,
                                     af.rock_texels.as_ptr() as *const c_void,
                                 );
                                 gl::UseProgram(ap.rock_program);
@@ -2952,14 +3050,7 @@ impl GpuPipeline {
                                     gl::Uniform4fv(ap.rk_waves, wc as i32, af.waves.as_ptr() as *const f32);
                                 }
                                 let rock_offset = (af.sand_index_count as usize * std::mem::size_of::<u32>()) as *const c_void;
-                                if clip.is_none() {
-                                    gl::DrawElements(gl::TRIANGLES, rock_index_count as i32, gl::UNSIGNED_INT, rock_offset);
-                                } else {
-                                    for r in &regions[..count] {
-                                        gl::Scissor(r[0] as i32, r[1] as i32, (r[2] - r[0]) as i32, (r[3] - r[1]) as i32);
-                                        gl::DrawElements(gl::TRIANGLES, rock_index_count as i32, gl::UNSIGNED_INT, rock_offset);
-                                    }
-                                }
+                                gl::DrawElements(gl::TRIANGLES, rock_index_count as i32, gl::UNSIGNED_INT, rock_offset);
                             }
 
                             if clip.is_some() {
@@ -3001,7 +3092,7 @@ impl GpuPipeline {
                     gl::Uniform2f(pass1.c_cell, grid.cell_w as f32, grid.cell_h as f32);
                 }
                 if prev.is_none_or(|p| p.3 != want_c.3) {
-                    gl::Uniform1i(pass1.c_atlas_cols, grid.atlas_cols);
+                    gl::Uniform1i(pass1.c_atlas_shift, grid.atlas_shift());
                 }
                 if prev.is_none_or(|p| p.4 != want_c.4) {
                     gl::Uniform1i(pass1.c_opaque, opaque as i32);
@@ -3658,6 +3749,79 @@ mod coalesce_tests {
         coalesce_rects(&mut rects, 2);
         rects.sort();
         assert_eq!(rects, vec![[0, 0, 22, 10], [500, 400, 24, 10]]);
+    }
+
+    #[test]
+    fn a_merge_absorbs_rectangles_its_bounding_box_covers() {
+        // Two bands and a block straddling both: joining the bands is the
+        // cheapest step, and their box already holds the block.
+        let mut rects = vec![[0, 0, 100, 10], [0, 20, 100, 10], [40, 5, 20, 20]];
+        coalesce_rects(&mut rects, 2);
+        assert_eq!(rects, vec![[0, 0, 100, 30]]);
+        // Whatever the input, no result rectangle lies inside another.
+        for n in [5usize, 12, 40, 300] {
+            let mut rects: Vec<[i32; 4]> =
+                (0..n as i32).map(|i| [(i * 97) % 900, (i * 61) % 700, 10 + (i * 13) % 90, 10 + (i * 29) % 70]).collect();
+            coalesce_rects(&mut rects, 4);
+            for (i, a) in rects.iter().enumerate() {
+                for (j, b) in rects.iter().enumerate() {
+                    assert!(i == j || !contains(*a, *b), "{b:?} inside {a:?} (n={n})");
+                }
+            }
+        }
+    }
+
+    /// Union area by painting a pixel grid (every test rectangle fits in 500 x 400).
+    fn painted_area(rects: &[[i32; 4]]) -> i64 {
+        let mut px = vec![false; 500 * 400];
+        for r in rects {
+            for y in r[1].max(0)..(r[1] + r[3]).min(400) {
+                for x in r[0].max(0)..(r[0] + r[2]).min(500) {
+                    px[(y * 500 + x) as usize] = true;
+                }
+            }
+        }
+        px.iter().filter(|&&p| p).count() as i64
+    }
+
+    #[test]
+    fn union_area_counts_overlaps_once() {
+        assert_eq!(rects_union_area(&[]), 0);
+        assert_eq!(rects_union_area(&[[3, 4, 0, 9], [1, 1, 5, -2]]), 0, "empty rectangles cover nothing");
+        assert_eq!(rects_union_area(&[[0, 0, 10, 10]]), 100);
+        assert_eq!(rects_union_area(&[[0, 0, 10, 10], [0, 0, 10, 10]]), 100);
+        assert_eq!(rects_union_area(&[[0, 0, 10, 10], [5, 5, 10, 10]]), 175);
+        assert_eq!(rects_union_area(&[[0, 0, 100, 100], [10, 10, 5, 5]]), 10_000);
+        let mut seed = 0x2545_f491u32;
+        let mut next = |m: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % m as u32) as i32
+        };
+        for n in 1..=16 {
+            for _ in 0..40 {
+                let rects: Vec<[i32; 4]> = (0..n).map(|_| [next(360), next(260), next(80), next(60)]).collect();
+                assert_eq!(rects_union_area(&rects), painted_area(&rects), "{rects:?}");
+            }
+        }
+        // Past the exact limit: never more than the summed area or the bounding box.
+        let many: Vec<[i32; 4]> = (0..40).map(|i| [i * 5, 0, 20, 20]).collect();
+        let union = rects_union_area(&many);
+        assert!(union >= painted_area(&many) && union <= 215 * 20, "{union}");
+    }
+
+    #[test]
+    fn atlas_columns_are_a_power_of_two_that_fits_the_atlas() {
+        let mut grid = GpuGrid::new(10, 5, 12.);
+        for width in [1, 9, 320, 1300, 2560, 4000, 6400, 9000] {
+            grid.set_size(width, 400, 1.);
+            let cols = grid.atlas_cols;
+            assert!(cols >= 1 && cols & (cols - 1) == 0, "{cols} columns at width {width}");
+            assert!(cols * grid.cell_w <= MAX_ATLAS_PX.max(grid.cell_w), "{cols} x {} px", grid.cell_w);
+            assert!(cols * 2 * grid.cell_w > MAX_ATLAS_PX || cols == MAX_ATLAS_COLS, "largest power of two that fits");
+            assert_eq!(1 << grid.atlas_shift(), cols);
+        }
     }
 
     #[test]

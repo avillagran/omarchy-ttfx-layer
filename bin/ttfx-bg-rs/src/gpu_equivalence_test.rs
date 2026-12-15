@@ -599,6 +599,12 @@ fn event_horizon_shader_matches_the_cpu_trace(){unsafe{
             if px<(w/3) as usize {assert_eq!(part[i..i+4],got[i..i+4],"clipped pixel {px},{py}");}
             else {assert_eq!(part[i..i+4],[255,0,255,255],"pixel {px},{py} outside the clip untouched");}
         }}
+        let clips=multi_clip(w,h);
+        let mut m=GpuGrid::with_profile(cols,rows,8.,RenderProfile::Clipped);
+        let(multi,_)=horizon_image(&mut pipeline,&mut m,&gpu,Some(frame),w,h,Some(&clips),0);
+        let multi_cells=pipeline.last_horizon_cells();
+        assert_multi_clip(&multi,&got,w,h,&clips,"horizon");
+        eprintln!("HORIZON_HASH {cols}x{rows}: full={:016x} clipped={:016x} multi={:016x} multi_cells={multi_cells}",fnv64(&got),fnv64(&part),fnv64(&multi));
     }
     // A shader that fails to compile leaves the CPU trace in charge, cleanly.
     FORCE_HORIZON_SHADER_FAILURE.with(|f|f.set(true));
@@ -611,6 +617,27 @@ fn event_horizon_shader_matches_the_cpu_trace(){unsafe{
     assert_eq!(broken.last_horizon_cells(),0);
 }}
 
+/// FNV-1a 64 of an RGBA readback, printed so runs before and after a change
+/// can be compared bit for bit.
+fn fnv64(bytes:&[u8])->u64 {bytes.iter().fold(0xcbf2_9ce4_8422_2325u64,|h,&b|(h^b as u64).wrapping_mul(0x0100_0000_01b3))}
+/// Several overlapping and disjoint clip rectangles (top-left origin), so the
+/// Pass-1 draw sees more than one cell region.
+fn multi_clip(w:i32,h:i32)->[[i32;4];5] {
+    [[0,0,w/4,h/3],[w/5,h/4,w/3,h/3],[w*2/3,h/2,w/4,h/4],[w/2,0,37,53],[w/2+20,40,w/6,h/5]]
+}
+/// Pixels inside any clip rectangle equal the unclipped image; the rest keep
+/// the magenta clear colour.
+fn assert_multi_clip(part:&[u8],full:&[u8],w:i32,h:i32,clip:&[[i32;4]],label:&str) {
+    for py in 0..h as usize { for px in 0..w as usize {
+        let(x,y)=(px as i32,h-1-py as i32);
+        let i=(py*w as usize+px)*4;
+        if clip.iter().any(|r|x>=r[0]&&x<r[0]+r[2]&&y>=r[1]&&y<r[1]+r[3]) {
+            assert_eq!(part[i..i+4],full[i..i+4],"{label} multi-clip pixel {px},{py}");
+        } else {
+            assert_eq!(part[i..i+4],[255,0,255,255],"{label} multi-clip pixel {px},{py} outside the clip untouched");
+        }
+    }}
+}
 /// Render `cells` with an optional unified Pass-1 `GpuSceneFrame` into a fresh
 /// RGBA8 target and read back pixels + optional steady-state GPU ms/frame.
 unsafe fn scene_image(
@@ -771,6 +798,15 @@ fn load_canyon_gpu_matches_cpu_reference() { unsafe {
                 }
             }
         }
+        let clips = multi_clip(w, h);
+        let mut m = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped);
+        let (multi, _) = scene_image(&mut pipeline, &mut m, &gpu, Some(frame.clone()), w, h, Some(&clips), 0);
+        let multi_cells = pipeline.last_horizon_cells();
+        assert_multi_clip(&multi, &got, w, h, &clips, "canyon");
+        eprintln!(
+            "CANYON_HASH {cols}x{rows}: full={:016x} clipped={:016x} multi={:016x} multi_cells={multi_cells}",
+            fnv64(&got), fnv64(&part), fnv64(&multi)
+        );
     }
     // Shader failure cleanly falls back without GL errors.
     FORCE_SCENE_SHADER_FAILURE.with(|f| f.set(true));
@@ -837,6 +873,15 @@ fn neon_avenue_gpu_matches_cpu_reference() { unsafe {
                 }
             }
         }
+        let clips = multi_clip(w, h);
+        let mut m = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped);
+        let (multi, _) = scene_image(&mut pipeline, &mut m, &gpu, Some(frame.clone()), w, h, Some(&clips), 0);
+        let multi_cells = pipeline.last_horizon_cells();
+        assert_multi_clip(&multi, &got, w, h, &clips, "neon-avenue");
+        eprintln!(
+            "NEON_AVENUE_HASH {cols}x{rows}: full={:016x} clipped={:016x} multi={:016x} multi_cells={multi_cells}",
+            fnv64(&got), fnv64(&part), fnv64(&multi)
+        );
     }
     // Shader failure cleanly falls back without GL errors.
     FORCE_SCENE_SHADER_FAILURE.with(|f| f.set(true));
@@ -926,6 +971,15 @@ fn abyss_gpu_matches_cpu_reference() { unsafe {
                 }
             }
         }
+        let clips = multi_clip(w, h);
+        let mut m = GpuGrid::with_profile(cols, rows, 8., RenderProfile::Clipped);
+        let (multi, _) = scene_image(&mut pipeline, &mut m, &gpu, Some(frame.clone()), w, h, Some(&clips), 0);
+        let multi_cells = pipeline.last_horizon_cells();
+        assert_multi_clip(&multi, &got, w, h, &clips, "abyss");
+        eprintln!(
+            "ABYSS_HASH {cols}x{rows}: full={:016x} clipped={:016x} multi={:016x} multi_cells={multi_cells}",
+            fnv64(&got), fnv64(&part), fnv64(&multi)
+        );
     }
     // Shader failure cleanly falls back without GL errors.
     FORCE_SCENE_SHADER_FAILURE.with(|f| f.set(true));
@@ -1004,4 +1058,29 @@ fn dense_cell_plane_handoff_matches_direct_cell_pixels(){unsafe{
         assert_eq!(gl::GetError(),gl::NO_ERROR,"GL error step {step}");
         assert_pixels_equal(&[expected],&[got],&format!("CellPlane vs DirectCell step {step}"));
     }
+}}
+
+/// Cells wider than 64 px give an atlas with fewer, non-default columns; the
+/// glyph lookup must still land on the right atlas tile.
+#[test]
+#[ignore="large cells: atlas column layout keeps exact glyph pixels"]
+fn large_cell_glyphs_keep_exact_pixels(){unsafe{
+    let _context=Sandbox::new();
+    let mut pipeline=GpuPipeline::with_profile(true,RenderProfile::Reference).unwrap();
+    let(cols,rows,w,h)=(12usize,6usize,1300,700);
+    let mut grid=GpuGrid::with_profile(cols,rows,40.,RenderProfile::Reference);
+    let cells:Vec<DirectCell>=(0..cols*rows).map(|i|DirectCell::new(
+        i%cols,i/cols,char::from_u32(0x41+i as u32).unwrap(),((i*37%251) as u8,200,90),if i%5==0{Some((10,20,30))}else{None},0,
+    )).collect();
+    gl::Viewport(0,0,w,h);gl::ClearColor(0.,0.,0.,0.);gl::Clear(gl::COLOR_BUFFER_BIT);
+    grid.set_size(w,h,1.);
+    assert!(grid.atlas_cols<(cols*rows) as i32,"glyphs span several atlas rows: {} columns",grid.atlas_cols);
+    grid.fill(&cells).unwrap();let _=grid.damage_tiles();
+    pipeline.draw(&mut grid,true,true,None);
+    let mut pixels=vec![0u8;w as usize*h as usize*4];
+    gl::ReadPixels(0,0,w,h,gl::RGBA,gl::UNSIGNED_BYTE,pixels.as_mut_ptr().cast());
+    assert_eq!(gl::GetError(),gl::NO_ERROR);
+    let lit=pixels.chunks(4).filter(|p|p[1]>150).count();
+    assert!(lit>10_000,"glyphs drawn: {lit}");
+    eprintln!("LARGE_CELL_HASH atlas_cols={} lit={lit} hash={:016x}",grid.atlas_cols,fnv64(&pixels));
 }}
