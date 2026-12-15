@@ -59,11 +59,12 @@ const HIGH_FPS_GPU_SCALE: f64 = HIGH_FPS_GPU_BUDGET / DEFAULT_GPU_BUDGET;
 /// Maximum ambient GPU baseline subtracted on active-busy counters (Apple AGX,
 /// AMD, NVML). Keeps startup frames from zeroing out the scene's own GPU cost.
 const MAX_ACTIVE_GPU_BASELINE: f64 = 0.08;
-/// Maximum ambient baseline on Intel RC6 (`IdleResidency`). A desktop at rest
-/// keeps the GPU in RC6 almost all the time (0.1% busy on a Broadwell
-/// MacBook Pro); more than this during calibration is the outgoing scene or
-/// start-up work, not ambient load.
-const MAX_IDLE_RESIDENCY_BASELINE: f64 = 0.25;
+/// Maximum ambient baseline on Intel RC6 (`IdleResidency`). Both Ivy Bridge
+/// (0.3% idle) and Broadwell MacBook Pro (0.1% idle) stay near 0% at rest;
+/// higher calibration readings are startup frames (measured 40–56% on
+/// Broadwell), so capping at 8% prevents subtracting the scene's own GPU load
+/// and causing 60 <-> 40 fps oscillation.
+const MAX_IDLE_RESIDENCY_BASELINE: f64 = 0.08;
 /// Share of the raw whole-GPU busy fraction always charged to the scene, so a
 /// period below `GPU_BASELINE_SUBTRACT * baseline` never reads as free.
 const MIN_ATTRIBUTED_GPU_SHARE: f64 = 0.20;
@@ -1779,10 +1780,10 @@ mod tests {
 
     #[test]
     fn gpu_baseline_subtraction_unlocks_high_ambient_igpu() {
-        // A capped Intel RC6 ambient of 25%; the scene brings the total to 55%.
-        // Subtracting 0.25 * 0.85 = 0.2125 leaves 0.3375 attributed to the scene.
+        // A capped Intel RC6 ambient of 8%; the scene brings the total to 55%.
+        // Subtracting 0.08 * 0.85 = 0.068 leaves 0.482 attributed to the scene.
         let attributed = subtract_gpu_baseline(0.55, MAX_IDLE_RESIDENCY_BASELINE);
-        assert!((attributed - 0.3375).abs() < 1e-9, "{attributed}");
+        assert!((attributed - 0.482).abs() < 1e-9, "{attributed}");
         assert_eq!(subtract_gpu_baseline(0.50, 0.0), 0.50, "zero baseline leaves sample intact");
         assert_eq!(subtract_gpu_baseline(1.5, 0.0), 1.0, "clamps at the whole GPU");
     }
@@ -1938,8 +1939,8 @@ mod tests {
         let attributed = subtract_gpu_baseline(0.20, agx.baseline);
         assert!(attributed > 0.12, "scene cost should remain visible: {attributed}");
 
-        // IdleResidency (Intel RC6): a desktop at rest is ~0.1% busy, so ~50%
-        // busy during calibration is start-up work and clamps to 25%.
+        // IdleResidency (Intel RC6): a desktop at rest is ~0.1-0.3% busy, so
+        // ~50% busy during calibration is start-up work and clamps to 8%.
         std::fs::write(&rc6_path, "1000\n").unwrap();
         let mut rc6 = GpuSampler::new(GpuMeter::IdleResidency(vec![rc6_path.clone()]));
         // +20 ms idle over a window of at least 80 ms reads >= 75% busy.
@@ -1951,7 +1952,7 @@ mod tests {
         let cal = rc6.calibrate_baseline(Duration::from_millis(80));
         handle.join().unwrap();
         assert!(cal.raw.is_some_and(|raw| raw > MAX_IDLE_RESIDENCY_BASELINE), "{cal:?}");
-        assert_eq!(cal.baseline, MAX_IDLE_RESIDENCY_BASELINE, "Intel RC6 ambient baseline caps at 25%");
+        assert_eq!(cal.baseline, MAX_IDLE_RESIDENCY_BASELINE, "Intel RC6 ambient baseline caps at 8%");
         assert_eq!(rc6.baseline, MAX_IDLE_RESIDENCY_BASELINE);
 
         let _ = std::fs::remove_dir_all(&root);
