@@ -580,6 +580,64 @@ fn corona(cv: &mut Canvas, (cx, cy): (f32, f32), radius: f32, depth: f32, time: 
 }
 /// A ragged glow round a disc on screen: corona, photon ring.
 fn halo(cv: &mut Canvas, (cx, cy): (f32, f32), radius: f32, depth: f32, time: f32, color: Color, layers: &[(f32, f32)], gate: f32) {
+    if layers.is_empty() || cv.cols == 0 || cv.rows == 0 {
+        return;
+    }
+    let aspect = cv.cam.aspect;
+    let n = ((TAU * radius * aspect * 1.4) as usize + 24).min(4000);
+    let mut sc = [(0f32, 0f32); 4000];
+    for (i, slot) in sc[..n].iter_mut().enumerate() {
+        let a = i as f32 / n as f32 * TAU;
+        *slot = (a.sin(), a.cos());
+    }
+    let (cols_f, rows_f) = (cv.cols as f32, cv.rows as f32);
+    for (li, &(reach, light)) in layers.iter().enumerate() {
+        let z_noise = time * 0.35 + li as f32 * 1.7;
+        if li == 0 {
+            let r0 = radius * reach;
+            let rx0 = r0 * aspect;
+            for &(sa, ca) in &sc[..n] {
+                let (px, py) = (cx + ca * rx0, cy + sa * r0);
+                if !cv.shows(px, py, depth) {
+                    continue;
+                }
+                let streak = noise3([ca * 3. + 9., sa * 3., z_noise]);
+                if streak < gate {
+                    continue;
+                }
+                let l = light * (0.6 + streak * 0.6);
+                cv.r.dot(px as i32, py as i32, depth, ramp(l), scale(color, l));
+            }
+        } else {
+            let li_scale = 0.25 * li as f32;
+            let r_min = radius * reach;
+            let r_max = radius * (reach + (1. - gate).max(0.) * li_scale);
+            for &(sa, ca) in &sc[..n] {
+                let (x_a, x_b) = (cx + ca * r_min * aspect, cx + ca * r_max * aspect);
+                if x_a.max(x_b) < 0. || x_a.min(x_b) >= cols_f {
+                    continue;
+                }
+                let (y_a, y_b) = (cy + sa * r_min, cy + sa * r_max);
+                if y_a.max(y_b) < 0. || y_a.min(y_b) >= rows_f {
+                    continue;
+                }
+                let streak = noise3([ca * 3. + 9., sa * 3., z_noise]);
+                if streak < gate {
+                    continue;
+                }
+                let r = radius * (reach + (streak - gate) * li_scale);
+                let (px, py) = (cx + ca * r * aspect, cy + sa * r);
+                if !cv.shows(px, py, depth) {
+                    continue;
+                }
+                let l = light * (0.6 + streak * 0.6);
+                cv.r.dot(px as i32, py as i32, depth, ramp(l), scale(color, l));
+            }
+        }
+    }
+}
+#[cfg(test)]
+fn halo_reference(cv: &mut Canvas, (cx, cy): (f32, f32), radius: f32, depth: f32, time: f32, color: Color, layers: &[(f32, f32)], gate: f32) {
     let aspect = cv.cam.aspect;
     let n = ((TAU * radius * aspect * 1.4) as usize + 24).min(4000);
     for (li, &(reach, light)) in layers.iter().enumerate() {

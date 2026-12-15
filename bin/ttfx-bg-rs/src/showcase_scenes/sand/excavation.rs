@@ -7,9 +7,16 @@
 //! bring the sand back; every beat pings a sonar ring out of the tablet that
 //! shows, as it passes, what still lies buried.
 use super::super::{mix, noise, scale, Color, Rng};
+use super::text::round_i32;
 use super::{hash, stamp, Field, Kit, Play, SandText};
+use crate::frame_handoff::{
+    plane_print_from_row_digests, row_digest_cell, row_digest_finish, CellPlane, GlyphTable,
+    ROW_DIGEST_SEED,
+};
 use crate::interactive_tunnel::Raster;
+use std::cell::RefCell;
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 /// A relic as pixel art: one letter per pixel, '.' clear, and its inks.
 struct Art {
@@ -155,8 +162,11 @@ const ARTS: [Art; 8] = [
 ];
 
 const SAND: Color = (198, 158, 98);
+const SAND_DIM_40: Color = (79, 63, 39);
+const SAND_DIM_55: Color = (108, 86, 53);
 const RIDGE: Color = (245, 208, 145);
 const BEDROCK: Color = (88, 64, 46);
+const BEDROCK_PEBBLE: Color = (114, 83, 59);
 const GLOW: Color = (255, 190, 85);
 const GLOW_HOT: Color = (255, 238, 175);
 const SONAR: Color = (70, 225, 255);
@@ -191,16 +201,134 @@ impl Circling {
     }
 }
 
-/// What lies under the sand in one cell.
-#[derive(Clone, Copy)]
-struct Bed {
-    ch: char,
-    color: Color,
-    owner: u8,
-}
 const NOBODY: u8 = 255;
 const TABLET: u8 = 254;
-const EMPTY: Bed = Bed { ch: '\0', color: (0, 0, 0), owner: NOBODY };
+const BED_CHARS: [char; 6] = ['\0', '█', '╱', '░', '▀', '▄'];
+
+#[inline]
+const fn encode_bed_glyph(ch: char) -> u8 {
+    match ch {
+        '█' => 1,
+        '╱' => 2,
+        '░' => 3,
+        '▀' => 4,
+        '▄' => 5,
+        _ => 0,
+    }
+}
+
+/// Static per-cell excavation attributes packed into one 16-byte record
+/// (`grain`, `radial`, `bed`, and `etched`).
+#[derive(Clone, Copy)]
+struct SiteCell {
+    grain: f32,
+    radial: f32,
+    bed_color: Color,
+    bed_owner: u8,
+    bed_glyph: u8,
+    etched: bool,
+}
+
+impl SiteCell {
+    #[inline]
+    fn clear_bed(&mut self) {
+        self.bed_color = (0, 0, 0);
+        self.bed_owner = NOBODY;
+        self.bed_glyph = 0;
+    }
+    #[inline]
+    fn set_bed(&mut self, ch: char, color: Color, owner: u8) {
+        self.bed_color = color;
+        self.bed_owner = owner;
+        self.bed_glyph = encode_bed_glyph(ch);
+    }
+}
+
+/// Reusable sparse-overlay depth stamp and per-row digest state for `draw_plane`.
+#[derive(Default)]
+struct OverlayScratch {
+    depth: Vec<f32>,
+    touched: Vec<usize>,
+    row_counts: Vec<u32>,
+    dirty_rows: Vec<bool>,
+}
+
+struct GlyphIds {
+    dark: u16,
+    med: u16,
+    light: u16,
+    bullet: u16,
+    dot_sm: u16,
+    dot_mid: u16,
+    full: u16,
+    top_half: u16,
+    bot_half: u16,
+    dash: u16,
+    tl: u16,
+    tr: u16,
+    bl: u16,
+    br: u16,
+    circle: u16,
+    lparen: u16,
+    rparen: u16,
+    bed: [u16; 6],
+    max_id: u16,
+}
+
+impl GlyphIds {
+    fn intern(table: &mut GlyphTable) -> Self {
+        for _ in 0..2 {
+            let e0 = table.epoch();
+            let dark = table.intern('▓', 1);
+            let med = table.intern('▒', 1);
+            let light = table.intern('░', 1);
+            let bullet = table.intern('•', 1);
+            let dot_sm = table.intern('∙', 1);
+            let dot_mid = table.intern('·', 1);
+            let full = table.intern('█', 1);
+            let slash = table.intern('╱', 1);
+            let top_half = table.intern('▀', 1);
+            let bot_half = table.intern('▄', 1);
+            let dash = table.intern('-', 1);
+            let tl = table.intern('┌', 1);
+            let tr = table.intern('┐', 1);
+            let bl = table.intern('└', 1);
+            let br = table.intern('┘', 1);
+            let circle = table.intern('●', 1);
+            let lparen = table.intern('(', 1);
+            let rparen = table.intern(')', 1);
+            if table.epoch() == e0 {
+                let all = [
+                    dark, med, light, bullet, dot_sm, dot_mid, full, slash, top_half, bot_half,
+                    dash, tl, tr, bl, br, circle, lparen, rparen,
+                ];
+                let max_id = all.into_iter().max().unwrap_or(0);
+                return Self {
+                    dark,
+                    med,
+                    light,
+                    bullet,
+                    dot_sm,
+                    dot_mid,
+                    full,
+                    top_half,
+                    bot_half,
+                    dash,
+                    tl,
+                    tr,
+                    bl,
+                    br,
+                    circle,
+                    lparen,
+                    rparen,
+                    bed: [0, full, slash, light, top_half, bot_half],
+                    max_id,
+                };
+            }
+        }
+        unreachable!("GlyphTable epoch stabilized on retry")
+    }
+}
 
 struct Relic {
     art: usize,
@@ -231,14 +359,11 @@ pub(super) struct Excavation {
     rows: usize,
     /// Sand depth: 1 is a full cover, more is a ridge.
     cover: Field,
-    bed: Vec<Bed>,
-    grain: Vec<f32>,
+    /// Packed static per-cell attributes (`grain`, `radial`, `bed`, `etched`).
+    site: Vec<SiteCell>,
     ripple: Vec<f32>,
-    /// Each cell's distance from the tablet centre, in rows, for the sonar.
-    radial: Vec<f32>,
-    /// The engraving: cells where a digit grain is at home.
-    etched: Vec<bool>,
     etched_cells: Vec<usize>,
+    overlay: RefCell<OverlayScratch>,
     digits: SandText,
     placed: bool,
     tablet: (i32, i32, i32, i32),
@@ -270,12 +395,10 @@ impl Excavation {
             cols: 0,
             rows: 0,
             cover: Field::default(),
-            bed: vec![],
-            grain: vec![],
+            site: vec![],
             ripple: vec![],
-            radial: vec![],
-            etched: vec![],
             etched_cells: vec![],
+            overlay: RefCell::new(OverlayScratch::default()),
             digits: SandText::new(true, true),
             placed: false,
             tablet: (0, 0, 0, 0),
@@ -310,8 +433,9 @@ impl Excavation {
     /// Clear the bed, lay the tablet and bury a new set at random places.
     fn bury(&mut self, kit: &Kit) {
         let (cols, rows) = (self.cols as i32, self.rows as i32);
-        self.bed.clear();
-        self.bed.resize(self.cols * self.rows, EMPTY);
+        for sc in &mut self.site {
+            sc.clear_bed();
+        }
         let (tx, ty, tw, th) = self.tablet;
         for y in ty.max(0)..(ty + th).min(rows) {
             for x in tx.max(0)..(tx + tw).min(cols) {
@@ -324,7 +448,7 @@ impl Excavation {
                 } else {
                     ('░', scale((96, 92, 86), 0.75 + g * 0.4))
                 };
-                self.bed[(y * cols + x) as usize] = Bed { ch, color, owner: TABLET };
+                self.site[(y * cols + x) as usize].set_bed(ch, color, TABLET);
             }
         }
         self.relics.clear();
@@ -376,28 +500,28 @@ impl Excavation {
                         (None, Some(b)) => ('▄', b),
                         _ => continue,
                     };
-                    self.bed[(y * cols + x) as usize] = Bed { ch, color, owner: id as u8 };
+                    self.site[(y * cols + x) as usize].set_bed(ch, color, id as u8);
                 }
             }
         }
-        for (i, v) in self.cover.v.iter_mut().enumerate() {
-            let tablet = self.bed[i].owner == TABLET;
-            *v = if tablet { 0.3 } else { 0.92 + self.grain[i] * 0.16 };
+        for (v, sc) in self.cover.v.iter_mut().zip(self.site.iter()) {
+            let tablet = sc.bed_owner == TABLET;
+            *v = if tablet { 0.3 } else { 0.92 + sc.grain * 0.16 };
         }
         self.cleared = 0.;
     }
     /// Cut the groove where the digit grains belong.
     fn etch(&mut self) {
         for &i in &self.etched_cells {
-            self.etched[i] = false;
+            self.site[i].etched = false;
         }
         self.etched_cells.clear();
         for g in &self.digits.grains {
-            let (x, y) = (g.home.0.round() as i32, g.home.1.round() as i32);
+            let (x, y) = (round_i32(g.home.0), round_i32(g.home.1));
             if x >= 0 && y >= 0 && (x as usize) < self.cols && (y as usize) < self.rows {
                 let i = y as usize * self.cols + x as usize;
-                if !self.etched[i] {
-                    self.etched[i] = true;
+                if !self.site[i].etched {
+                    self.site[i].etched = true;
                     self.etched_cells.push(i);
                 }
             }
@@ -405,9 +529,9 @@ impl Excavation {
     }
     /// Sand pushed off `from` lands `push` rows further along `n`, past the rim.
     fn landing(&self, kit: &Kit, x: usize, y: usize, n: (f32, f32), push: f32) -> usize {
-        let tx = (x as f32 + n.0 * kit.aspect * push).round();
-        let ty = (y as f32 + n.1 * push).round();
-        if tx < 0. || ty < 0. || tx >= self.cols as f32 || ty >= self.rows as f32 {
+        let tx = round_i32(x as f32 + n.0 * kit.aspect * push);
+        let ty = round_i32(y as f32 + n.1 * push);
+        if tx < 0 || ty < 0 || tx as usize >= self.cols || ty as usize >= self.rows {
             usize::MAX
         } else {
             ty as usize * self.cols + tx as usize
@@ -441,7 +565,7 @@ impl Excavation {
                 return;
             }
             let take = (w.sqrt() * pass + w * rate).min(d);
-            let push = radius * w + 0.4 + self.grain[i] * 0.7;
+            let push = radius * w + 0.4 + self.site[i].grain * 0.7;
             moves.push((i, self.landing(kit, x, y, n, push), take));
         });
         self.moves = moves;
@@ -473,7 +597,7 @@ impl Excavation {
                     continue;
                 }
                 let n = if d > 0.01 { (dx / d, dy / d) } else { (0., -1.) };
-                let push = radius - d + 0.3 + self.grain[i] * 0.8;
+                let push = radius - d + 0.3 + self.site[i].grain * 0.8;
                 moves.push((i, self.landing(kit, x, y, n, push), take));
             }
         }
@@ -523,18 +647,27 @@ impl Play for Excavation {
         self.rows = rows;
         let n = cols * rows;
         self.cover = Field::new(cols, rows, 1.);
-        self.grain = (0..n).map(|i| hash(i as u32 ^ 0x9e37_79b9)).collect();
         let tw = ((cols as f32 * 0.58) as i32).max(1);
         let th = ((rows as f32 * 0.32) as i32).max(1);
         self.tablet = ((cols as i32 - tw) / 2, (rows as i32 - th) / 2, tw, th);
         let (cx, cy) = (cols as f32 * 0.5, rows as f32 * 0.5);
-        self.radial.clear();
+        self.site.clear();
+        self.site.reserve(n);
         self.ripple.clear();
+        self.ripple.reserve(n);
         for y in 0..rows {
             for x in 0..cols {
+                let i = y * cols + x;
                 let u = x as f32 / kit.aspect;
                 let (dx, dy) = (u - cx / kit.aspect, y as f32 - cy);
-                self.radial.push((dx * dx + dy * dy).sqrt());
+                self.site.push(SiteCell {
+                    grain: hash(i as u32 ^ 0x9e37_79b9),
+                    radial: (dx * dx + dy * dy).sqrt(),
+                    bed_color: (0, 0, 0),
+                    bed_owner: NOBODY,
+                    bed_glyph: 0,
+                    etched: false,
+                });
                 // Wind ripples: long wavering crests a few rows apart, wide
                 // enough apart that the grid cannot alias them into a check.
                 let bend = noise(u * 0.05, y as f32 * 0.08) * 6.;
@@ -542,8 +675,15 @@ impl Play for Excavation {
                 self.ripple.push(w * 0.5 + 0.5);
             }
         }
-        self.etched = vec![false; n];
         self.etched_cells.clear();
+        {
+            let mut ov = self.overlay.borrow_mut();
+            ov.depth.clear();
+            ov.depth.resize(n, f32::NEG_INFINITY);
+            ov.touched.clear();
+            ov.row_counts.resize(rows, 0);
+            ov.dirty_rows.resize(rows, false);
+        }
         let (tx, ty, tw, th) = self.tablet;
         let (mx, my) = ((tw as f32 * 0.06) as i32 + 1, (th as f32 * 0.14) as i32 + 1);
         self.placed = cols >= 8 && rows >= 4;
@@ -602,18 +742,32 @@ impl Play for Excavation {
         }
 
         // The wind brings the sand back, a quarter of the rows a frame.
+        // Split tablet rows by `self.tablet` X-bounds so `step()` never loads `bed_owner`.
         let storm = (self.storm > 0.) as u8 as f32;
         let base = 0.011 + self.gust * 0.09 + self.boost * 0.06 + storm * 0.9;
         let span = dt * 4.;
         let phase = self.phase % 4;
         self.phase += 1;
+        let (tx, ty, tw, th) = self.tablet;
+        let tx0 = tx.clamp(0, self.cols as i32) as usize;
+        let tx1 = (tx + tw).clamp(0, self.cols as i32) as usize;
+        let ty0 = ty.clamp(0, self.rows as i32) as usize;
+        let ty1 = (ty + th).clamp(0, self.rows as i32) as usize;
+        let recover = |cover: &mut [f32], site: &[SiteCell], target: f32| {
+            for (v, sc) in cover.iter_mut().zip(site.iter()) {
+                let k = (base * (0.3 + 1.4 * sc.grain) * span).min(1.);
+                *v += (target - *v) * k;
+            }
+        };
         for y in (phase..self.rows).step_by(4) {
             let row = y * self.cols;
-            for i in row..row + self.cols {
-                let target = if self.bed[i].owner == TABLET { 0.3 } else { 1. };
-                let k = (base * (0.3 + 1.4 * self.grain[i]) * span).min(1.);
-                let v = &mut self.cover.v[i];
-                *v += (target - *v) * k;
+            let end = row + self.cols;
+            if y >= ty0 && y < ty1 && tx0 < tx1 {
+                recover(&mut self.cover.v[row..row + tx0], &self.site[row..row + tx0], 1.);
+                recover(&mut self.cover.v[row + tx0..row + tx1], &self.site[row + tx0..row + tx1], 0.3);
+                recover(&mut self.cover.v[row + tx1..end], &self.site[row + tx1..end], 1.);
+            } else {
+                recover(&mut self.cover.v[row..end], &self.site[row..end], 1.);
             }
         }
 
@@ -657,7 +811,7 @@ impl Play for Excavation {
                 for y in relic.y..relic.y + relic.h {
                     for x in relic.x..relic.x + relic.w {
                         let i = (y * cols + x) as usize;
-                        if self.bed[i].owner as usize == id {
+                        if self.site[i].bed_owner as usize == id {
                             all += 1;
                             bare += (self.cover.v[i] < 0.35) as usize;
                         }
@@ -696,6 +850,8 @@ impl Play for Excavation {
         let speed = rows as f32 * 0.55;
         let width = 1.4 * reach;
         let trail = rows as f32 * 0.12;
+        let inv_width = 1. / width;
+        let inv_trail = 1. / trail;
         let mut rings = [(0f32, 0f32); 16];
         let mut n_rings = 0usize;
         for &t in self.pings.iter().take(rings.len()) {
@@ -704,6 +860,7 @@ impl Play for Excavation {
             n_rings += 1;
         }
         let rings = &rings[..n_rings];
+        let (cy, max_dx) = (rows as f32 * 0.5, cols as f32 * 0.5 / kit.aspect);
         let everything = (self.reveal / 1.2).min(1.);
         let glow_beat = 0.88 + (kit.time * 1.7).sin() * 0.12 + s.treble * 0.25;
         let shift = self.drift as usize;
@@ -715,6 +872,20 @@ impl Play for Excavation {
             if spans.is_empty() {
                 continue;
             }
+            let mut row_rings = [(0f32, 0f32); 16];
+            let mut n_row_rings = 0usize;
+            if !rings.is_empty() {
+                let dy = (y as f32 - cy).abs();
+                let r_min = (dy - 0.01).max(0.);
+                let r_max = (max_dx * max_dx + dy * dy).sqrt() + 0.01;
+                for &(rr, st) in rings {
+                    if rr + width > r_min && rr - trail < r_max {
+                        row_rings[n_row_rings] = (rr, st);
+                        n_row_rings += 1;
+                    }
+                }
+            }
+            let row_rings = &row_rings[..n_row_rings];
             let row = y * cols;
             for &(x0, x1) in spans {
                 // The ripples drift with the wind: a running index, no division per cell.
@@ -726,40 +897,44 @@ impl Play for Excavation {
                     if rx == cols {
                         rx = 0;
                     }
+                    let sc = self.site[i];
                     let d = v[i];
                     let mut sonar = 0.;
-                    if !rings.is_empty() {
-                        let dist = self.radial[i];
-                        for &(rr, st) in rings {
+                    if !row_rings.is_empty() {
+                        let dist = sc.radial;
+                        for &(rr, st) in row_rings {
                             let e = rr - dist;
                             if e > -width && e < trail {
-                                sonar += st * if e < 0. { 1. + e / width } else { 1. - e / trail };
+                                sonar += st * if e < 0. { 1. + e * inv_width } else { 1. - e * inv_trail };
                             }
                         }
                     }
                     let sonar = sonar.min(1.);
-                    let (xi, yi) = (x as i32, y as i32);
-                    let g = self.grain[i];
-                    if self.etched[i] {
+                    let g = sc.grain;
+                    if sc.etched {
                         // The groove a grain left: a dark cut in the stone, or
                         // a dip in the sand over it. The grains at home cover it.
                         let t = (1. - d).clamp(0., 1.);
                         let ch = if d < 0.5 { '▓' } else { '▒' };
-                        r.dot(xi, yi, 4., ch, mix(scale(SAND, 0.4), (40, 34, 28), t));
+                        r.put_in_bounds(i, 4., ch, mix(SAND_DIM_40, (40, 34, 28), t));
                         continue;
                     }
-                    let b = self.bed[i];
-                    if b.ch != '\0' {
+                    if sc.bed_glyph != 0 {
                         // The tablet's stone shows through more sand than a relic does.
-                        let edge = if b.owner == TABLET { 0.75 } else { 0.6 };
+                        let edge = if sc.bed_owner == TABLET { 0.75 } else { 0.6 };
                         let vis = ((edge - d) / 0.4).clamp(0., 1.);
                         if vis > 0. && g < vis * 1.3 {
-                            r.dot(xi, yi, 5., b.ch, scale(b.color, (0.3 + 0.7 * vis) * (1. + sonar * 0.3)));
+                            r.put_in_bounds(
+                                i,
+                                5.,
+                                BED_CHARS[sc.bed_glyph as usize],
+                                scale(sc.bed_color, (0.3 + 0.7 * vis) * (1. + sonar * 0.3)),
+                            );
                             continue;
                         }
-                        let seen = if b.owner == TABLET { 0. } else { (sonar + everything).min(1.) };
+                        let seen = if sc.bed_owner == TABLET { 0. } else { (sonar + everything).min(1.) };
                         if seen > 0.05 {
-                            r.dot(xi, yi, 5., '▒', scale(SONAR, 0.15 + seen * 0.6));
+                            r.put_in_bounds(i, 5., '▒', scale(SONAR, 0.15 + seen * 0.6));
                             continue;
                         }
                     }
@@ -767,12 +942,12 @@ impl Play for Excavation {
                         // Bare ground, or a last few grains on it.
                         if d >= 0.12 && g < d * 1.5 {
                             let ch = if g < d * 0.5 { '∙' } else { '·' };
-                            r.dot(xi, yi, 5., ch, mix(scale(SAND, 0.4 + d), SONAR, sonar * 0.5));
+                            r.put_in_bounds(i, 5., ch, mix(scale(SAND, 0.4 + d), SONAR, sonar * 0.5));
                         } else if g < 0.5 {
                             // Packed earth, with a pebble here and there.
-                            r.dot(xi, yi, 5., '░', mix(scale(BEDROCK, 0.5 + g * 0.6), SONAR, sonar * 0.5));
+                            r.put_in_bounds(i, 5., '░', mix(scale(BEDROCK, 0.5 + g * 0.6), SONAR, sonar * 0.5));
                         } else if g < 0.56 {
-                            r.dot(xi, yi, 5., '•', mix(scale(BEDROCK, 1.3), SONAR, sonar * 0.5));
+                            r.put_in_bounds(i, 5., '•', mix(BEDROCK_PEBBLE, SONAR, sonar * 0.5));
                         }
                         continue;
                     }
@@ -804,10 +979,10 @@ impl Play for Excavation {
                     // of the screen, every frame.
                     let t = (heap * 1.4 + rip * 0.2 + glint * 0.5).min(1.);
                     let light = shade * (0.42 + rip * 0.32 + g * 0.16 + glint * 0.4) * (0.55 + 0.45 * d.min(1.));
-                    let lit = |a: u8, b: u8| ((a as f32 + (b as f32 - a as f32) * t) * light).min(255.) as u8;
+                    let lit = |a: u8, b: u8| ((a as f32 + (b as f32 - a as f32) * t) * light).min(255.) as i32 as u8;
                     let tone = (lit(SAND.0, RIDGE.0), lit(SAND.1, RIDGE.1), lit(SAND.2, RIDGE.2));
                     let color = if sonar > 0. { mix(tone, SONAR, sonar * 0.55) } else { tone };
-                    r.dot(xi, yi, 5., ch, color);
+                    r.put_in_bounds(i, 5., ch, color);
                 }
             }
         }
@@ -829,7 +1004,7 @@ impl Play for Excavation {
             let breathe = 1. + (kit.time * 4.).sin().abs() * 0.6 + s.bass;
             let (bx, by) = (breathe * kit.aspect, breathe * 0.5);
             for (x, y, ch) in [(x0 - bx, y0 - by, '┌'), (x1 + bx, y0 - by, '┐'), (x0 - bx, y1 + by, '└'), (x1 + bx, y1 + by, '┘')] {
-                r.dot(x.round() as i32, y.round() as i32, 0.5, ch, accent);
+                r.dot(round_i32(x), round_i32(y), 0.5, ch, accent);
             }
             let name = ARTS[relic.art].name;
             let room = ((x1 - x0) * 1.6).max(cols as f32 * 0.12);
@@ -838,31 +1013,31 @@ impl Play for Excavation {
             let (_, h) = crate::scenes3d::cyber::type_size(name, k);
             let over = y0 - by - h as f32 - 1.;
             let y = if over >= 0. { over } else { (y1 + by + 1.).min(rows as f32 - h as f32) };
-            stamp(r, kit, name, k, ((x0 + x1) * 0.5, y.round() as i32, 0.6), scale(accent, 0.9 + s.treble * 0.2));
+            stamp(r, kit, name, k, ((x0 + x1) * 0.5, round_i32(y), 0.6), scale(accent, 0.9 + s.treble * 0.2));
         }
         // The digit grains: at home they glow through the sand over them;
         // brushed loose they lie on top of it, a scatter of sparks.
         let hot = mix(GLOW, GLOW_HOT, s.bass * 0.3 + everything * 0.4);
-        self.digits.draw(r, 3.5, |g| {
-            let (x, y) = g.cell();
+        self.digits.for_each_cell(|g, x, y| {
             let d = if x >= 0 && y >= 0 && (x as usize) < cols && (y as usize) < rows { v[y as usize * cols + x as usize] } else { 0. };
-            if g.away() < 0.6 {
+            let (ch, color) = if g.away() < 0.6 {
                 let t = (1.15 - d).clamp(0.32, 1.);
                 let ch = if d < 0.35 { '█' } else if d < 0.8 { '▓' } else { '▒' };
-                Some((ch, scale(mix(scale(SAND, 0.55), hot, t), glow_beat * (0.92 + g.shade * 0.12))))
+                (ch, scale(mix(SAND_DIM_55, hot, t), glow_beat * (0.92 + g.shade * 0.12)))
             } else {
                 // Loose on warm sand they must out-shine it: hot and sparkling.
                 let glint = (kit.time * 5. + g.phase).sin().max(0.).powi(4);
                 let ch = if glint > 0.5 { '●' } else { '•' };
-                Some((ch, scale(mix(GLOW, GLOW_HOT, 0.4 + glint * 0.6), 1. + glint * 0.25 + s.treble * 0.1)))
-            }
+                (ch, scale(mix(GLOW, GLOW_HOT, 0.4 + glint * 0.6), 1. + glint * 0.25 + s.treble * 0.1))
+            };
+            r.dot(x, y, 3.5, ch, color);
         });
         if let Some(c) = kit.cursor {
             // The brush head: four bristle tufts round the cursor.
             let rad = (2. + kit.charge * 2.5) * reach;
             let tone = scale(RIDGE, 0.55);
             for (dx, dy, ch) in [(-1., 0., '('), (1., 0., ')')] {
-                r.dot((c.0 + dx * rad * kit.aspect).round() as i32, (c.1 + dy).round() as i32, 0.4, ch, tone);
+                r.dot(round_i32(c.0 + dx * rad * kit.aspect), round_i32(c.1 + dy), 0.4, ch, tone);
             }
         }
         if !self.relics.is_empty() && rows >= 24 && cols >= 48 {
@@ -878,6 +1053,461 @@ impl Play for Excavation {
             let (w, _) = crate::scenes3d::cyber::type_size(&label, k);
             stamp(r, kit, &label, k, (2. + w as f32 / 2., 1, 0.2), scale(ACCENT, 0.55 + everything * 0.4));
         }
+    }
+
+    fn draw_plane(
+        &self,
+        kit: &Kit,
+        mask: Option<&Arc<crate::occlusion::VisibleMask>>,
+        plane: &mut CellPlane,
+        table: &mut GlyphTable,
+    ) -> Option<u64> {
+        let (cols, rows) = (self.cols, self.rows);
+        let total = cols * rows;
+        if cols == 0 || rows == 0 || self.cover.v.len() != total || kit.cols != cols || kit.rows != rows {
+            return None;
+        }
+        let ids = GlyphIds::intern(table);
+        let any_hi = ids.max_id >= 256;
+        let need_fg = total * 4;
+        plane.cols = cols;
+        plane.rows = rows;
+        plane.has_hi = any_hi;
+        if plane.fg.len() != need_fg {
+            plane.fg.resize(need_fg, 0);
+        }
+        if any_hi {
+            if plane.hi.len() != total {
+                plane.hi.resize(total, 0);
+            } else {
+                plane.hi.fill(0);
+            }
+        }
+        if plane.row_digests.len() != rows {
+            plane.row_digests.resize(rows, 0);
+        }
+
+        let mut scratch = self.overlay.borrow_mut();
+        if scratch.depth.len() != total {
+            scratch.depth.clear();
+            scratch.depth.resize(total, f32::NEG_INFINITY);
+        }
+        if scratch.row_counts.len() != rows {
+            scratch.row_counts.resize(rows, 0);
+        }
+        if scratch.dirty_rows.len() != rows {
+            scratch.dirty_rows.resize(rows, false);
+        }
+
+        let s = kit.sound;
+        let reach = kit.reach.max(0.8);
+        let speed = rows as f32 * 0.55;
+        let width = 1.4 * reach;
+        let trail = rows as f32 * 0.12;
+        let inv_width = 1. / width;
+        let inv_trail = 1. / trail;
+        let mut rings = [(0f32, 0f32); 16];
+        let mut n_rings = 0usize;
+        for &t in self.pings.iter().take(rings.len()) {
+            let age = kit.time - t;
+            rings[n_rings] = (age * speed, (1. - age / 2.4).max(0.));
+            n_rings += 1;
+        }
+        let rings = &rings[..n_rings];
+        let (cy, max_dx) = (rows as f32 * 0.5, cols as f32 * 0.5 / kit.aspect);
+        let everything = (self.reveal / 1.2).min(1.);
+        let glow_beat = 0.88 + (kit.time * 1.7).sin() * 0.12 + s.treble * 0.25;
+        let shift = self.drift as usize;
+        let v = &self.cover.v;
+        let mask_ref = mask.map(Arc::as_ref);
+        let full = [(0, cols)];
+
+        for y in 0..rows {
+            let spans = mask_ref.map_or(full.as_slice(), |m| m.row_spans(y));
+            let row = y * cols;
+            if spans.is_empty() {
+                plane.fg[row * 4..(row + cols) * 4].fill(0);
+                plane.row_digests[y] = row_digest_finish(ROW_DIGEST_SEED, 0);
+                scratch.row_counts[y] = 0;
+                scratch.dirty_rows[y] = false;
+                continue;
+            }
+            let mut row_rings = [(0f32, 0f32); 16];
+            let mut n_row_rings = 0usize;
+            if !rings.is_empty() {
+                let dy = (y as f32 - cy).abs();
+                let r_min = (dy - 0.01).max(0.);
+                let r_max = (max_dx * max_dx + dy * dy).sqrt() + 0.01;
+                for &(rr, st) in rings {
+                    if rr + width > r_min && rr - trail < r_max {
+                        row_rings[n_row_rings] = (rr, st);
+                        n_row_rings += 1;
+                    }
+                }
+            }
+            let row_rings = &row_rings[..n_row_rings];
+            let has_rings = !row_rings.is_empty();
+            let site_row = &self.site[row..row + cols];
+            let rip_row = &self.ripple[row..row + cols];
+            let v_row = &v[row..row + cols];
+            let fg_row = &mut plane.fg[row * 4..(row + cols) * 4];
+            let y_inner = y > 0 && y + 1 < rows;
+            let mut row_h = ROW_DIGEST_SEED;
+            let mut row_count = 0usize;
+            let mut prev_x = 0usize;
+            for &(x0, x1) in spans {
+                if prev_x < x0 {
+                    fg_row[prev_x * 4..x0 * 4].fill(0);
+                }
+                prev_x = x1;
+                let mut rx = (shift + x0) % cols;
+                for x in x0..x1 {
+                    let i = row + x;
+                    let off = x * 4;
+                    let rip = rip_row[rx];
+                    rx += 1;
+                    if rx == cols {
+                        rx = 0;
+                    }
+                    let sc = site_row[x];
+                    let d = v_row[x];
+                    let sonar = if has_rings {
+                        let dist = sc.radial;
+                        let mut acc = 0.;
+                        for &(rr, st) in row_rings {
+                            let e = rr - dist;
+                            if e > -width && e < trail {
+                                acc += st * if e < 0. { 1. + e * inv_width } else { 1. - e * inv_trail };
+                            }
+                        }
+                        acc.min(1.)
+                    } else {
+                        0.
+                    };
+                    let g = sc.grain;
+                    let cell: Option<(u16, Color)> = if sc.etched {
+                        let t = (1. - d).clamp(0., 1.);
+                        let id = if d < 0.5 { ids.dark } else { ids.med };
+                        Some((id, mix(SAND_DIM_40, (40, 34, 28), t)))
+                    } else {
+                        let bed_hit = if sc.bed_glyph != 0 {
+                            let edge = if sc.bed_owner == TABLET { 0.75 } else { 0.6 };
+                            if d < edge {
+                                let vis = ((edge - d) * 2.5).min(1.);
+                                if g < vis * 1.3 {
+                                    Some((
+                                        ids.bed[sc.bed_glyph as usize],
+                                        scale(sc.bed_color, (0.3 + 0.7 * vis) * (1. + sonar * 0.3)),
+                                    ))
+                                } else {
+                                    let seen = if sc.bed_owner == TABLET { 0. } else { (sonar + everything).min(1.) };
+                                    if seen > 0.05 {
+                                        Some((ids.med, scale(SONAR, 0.15 + seen * 0.6)))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            } else if sc.bed_owner != TABLET && (sonar + everything) > 0.05 {
+                                let seen = (sonar + everything).min(1.);
+                                Some((ids.med, scale(SONAR, 0.15 + seen * 0.6)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if bed_hit.is_some() {
+                            bed_hit
+                        } else if d < 0.45 {
+                            if d >= 0.12 && g < d * 1.5 {
+                                let id = if g < d * 0.5 { ids.dot_sm } else { ids.dot_mid };
+                                Some((id, mix(scale(SAND, 0.4 + d), SONAR, sonar * 0.5)))
+                            } else if g < 0.5 {
+                                Some((ids.light, mix(scale(BEDROCK, 0.5 + g * 0.6), SONAR, sonar * 0.5)))
+                            } else if g < 0.56 {
+                                Some((ids.bullet, mix(BEDROCK_PEBBLE, SONAR, sonar * 0.5)))
+                            } else {
+                                None
+                            }
+                        } else {
+                            let heap = (d - 1.).max(0.);
+                            if rip < 0.25 && g > 0.6 && heap < 0.1 && sonar < 0.05 {
+                                None
+                            } else {
+                                let (sx, sy) = if y_inner && x > 0 && x + 1 < cols {
+                                    ((v_row[x + 1] - v_row[x - 1]) * 0.5, (v[i + cols] - v[i - cols]) * 0.5)
+                                } else {
+                                    (0., 0.)
+                                };
+                                let shade = (0.75 - sx * 2.4 - sy * 3.).clamp(0.25, 1.45);
+                                let id = if heap > 0.5 {
+                                    ids.dark
+                                } else if heap > 0.15 || rip > 0.9 {
+                                    ids.med
+                                } else if g < 0.03 {
+                                    ids.bullet
+                                } else {
+                                    ids.light
+                                };
+                                let glint = if g < 0.03 { 0.5 + (kit.time * 2.5 + g * 900.).sin() * 0.5 } else { 0. };
+                                let t = (heap * 1.4 + rip * 0.2 + glint * 0.5).min(1.);
+                                let light = shade * (0.42 + rip * 0.32 + g * 0.16 + glint * 0.4) * (0.55 + 0.45 * d.min(1.));
+                                let lit = |a: u8, b: u8| ((a as f32 + (b as f32 - a as f32) * t) * light).min(255.) as i32 as u8;
+                                let tone = (lit(SAND.0, RIDGE.0), lit(SAND.1, RIDGE.1), lit(SAND.2, RIDGE.2));
+                                let color = if sonar > 0. { mix(tone, SONAR, sonar * 0.55) } else { tone };
+                                Some((id, color))
+                            }
+                        }
+                    };
+                    let dst = &mut fg_row[off..off + 4];
+                    if let Some((id, color)) = cell {
+                        dst.copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
+                        if any_hi && id >= 256 {
+                            plane.hi[i] = ((id >> 8) as u8) << 1;
+                        }
+                        row_h = row_digest_cell(row_h, x, color.0, color.1, color.2, id);
+                        row_count += 1;
+                    } else {
+                        dst.fill(0);
+                    }
+                }
+            }
+            if prev_x < cols {
+                fg_row[prev_x * 4..cols * 4].fill(0);
+            }
+            plane.row_digests[y] = row_digest_finish(row_h, row_count);
+            scratch.row_counts[y] = row_count as u32;
+            scratch.dirty_rows[y] = false;
+        }
+
+        // Sparse overlay helper matching `Raster::dot` strict `<` depth tie-breaking bit-exact.
+        let mut dot = |x: i32, y: i32, z: f32, id: u16, color: Color, plane: &mut CellPlane, scratch: &mut OverlayScratch| {
+            if x < 0 || y < 0 || x as usize >= cols || y as usize >= rows {
+                return;
+            }
+            let (xu, yu) = (x as usize, y as usize);
+            let i = yu * cols + xu;
+            if mask_ref.is_some_and(|m| !m.index_visible(i)) {
+                return;
+            }
+            let prev = scratch.depth[i];
+            let cur_z = if prev != f32::NEG_INFINITY {
+                prev
+            } else {
+                let drawn = plane.fg[i * 4 + 3] != 0 || (any_hi && plane.hi[i] != 0);
+                if !drawn {
+                    f32::INFINITY
+                } else if self.site[i].etched {
+                    4.
+                } else {
+                    5.
+                }
+            };
+            if z < cur_z {
+                if prev == f32::NEG_INFINITY {
+                    scratch.touched.push(i);
+                }
+                scratch.depth[i] = z;
+                let off = i * 4;
+                plane.fg[off..off + 4].copy_from_slice(&[color.0, color.1, color.2, (id & 0xff) as u8]);
+                if any_hi {
+                    plane.hi[i] = if id >= 256 { ((id >> 8) as u8) << 1 } else { 0 };
+                }
+                scratch.dirty_rows[yu] = true;
+            }
+        };
+
+        for m in &self.motes {
+            let fade = (m.life / m.span).min(1.) * ((m.span - m.life) * 4.).min(1.);
+            let fast = m.vx.abs() > 45. * reach;
+            dot(
+                m.x as i32,
+                m.y as i32,
+                2.,
+                if fast { ids.dash } else { ids.dot_mid },
+                scale(RIDGE, 0.35 + fade * 0.6),
+                plane,
+                &mut scratch,
+            );
+        }
+
+        let stamp_plane = |s_txt: &str,
+                           k: usize,
+                           (cx, y_pos, z): (f32, i32, f32),
+                           color: Color,
+                           plane: &mut CellPlane,
+                           scratch: &mut OverlayScratch,
+                           dot: &mut dyn FnMut(i32, i32, f32, u16, Color, &mut CellPlane, &mut OverlayScratch)| {
+            let (w, _) = crate::scenes3d::cyber::type_size(s_txt, k);
+            let x_pos = round_i32(cx - w as f32 / 2.);
+            crate::scenes3d::cyber::pixel_text_with((cols, rows), (x_pos, y_pos, z), s_txt, k.max(1), color, |x, y, z, ch, col| {
+                let id = match ch {
+                    '█' => ids.full,
+                    '▀' => ids.top_half,
+                    _ => ids.bot_half,
+                };
+                dot(x, y, z, id, col, plane, scratch);
+            });
+        };
+
+        for relic in &self.relics {
+            if relic.lit < 0.05 {
+                continue;
+            }
+            let (x0, y0) = (relic.x as f32, relic.y as f32);
+            let (x1, y1) = ((relic.x + relic.w - 1) as f32, (relic.y + relic.h - 1) as f32);
+            let glow = (0.3 + s.bass * 0.3) * relic.lit;
+            let a = glow.min(1.);
+            if a > 0.01 {
+                let lx0 = relic.x.max(0) as usize;
+                let lx1 = ((relic.x + relic.w).max(0) as usize).min(cols);
+                let ly0 = relic.y.max(0) as usize;
+                let ly1 = ((relic.y + relic.h).max(0) as usize).min(rows);
+                for yy in ly0..ly1 {
+                    let mut touched_row = false;
+                    for xx in lx0..lx1 {
+                        let i = yy * cols + xx;
+                        let off = i * 4;
+                        let drawn = plane.fg[off + 3] != 0 || (any_hi && plane.hi[i] != 0);
+                        if !drawn {
+                            continue;
+                        }
+                        let (cr, cg, cb) = (plane.fg[off], plane.fg[off + 1], plane.fg[off + 2]);
+                        let peak = cr.max(cg).max(cb).max(1) as f32;
+                        let gain = (1. + a * 4.).max(a * 170. / peak);
+                        let up = |val: u8| {
+                            let val = (val as f32 * gain).min(255.);
+                            (val + (255. - val) * a * 0.45) as u8
+                        };
+                        plane.fg[off] = up(cr);
+                        plane.fg[off + 1] = up(cg);
+                        plane.fg[off + 2] = up(cb);
+                        touched_row = true;
+                    }
+                    if touched_row {
+                        scratch.dirty_rows[yy] = true;
+                    }
+                }
+            }
+            let accent = scale(ACCENT, 0.4 + relic.lit * 0.6);
+            let breathe = 1. + (kit.time * 4.).sin().abs() * 0.6 + s.bass;
+            let (bx, by) = (breathe * kit.aspect, breathe * 0.5);
+            for (x, y, id) in [
+                (x0 - bx, y0 - by, ids.tl),
+                (x1 + bx, y0 - by, ids.tr),
+                (x0 - bx, y1 + by, ids.bl),
+                (x1 + bx, y1 + by, ids.br),
+            ] {
+                dot(round_i32(x), round_i32(y), 0.5, id, accent, plane, &mut scratch);
+            }
+            let name = ARTS[relic.art].name;
+            let room = ((x1 - x0) * 1.6).max(cols as f32 * 0.12);
+            let most = (rows / 40).max(1);
+            let k = (1..=most).rev().find(|&k| crate::scenes3d::cyber::type_size(name, k).0 as f32 <= room).unwrap_or(1);
+            let (_, h) = crate::scenes3d::cyber::type_size(name, k);
+            let over = y0 - by - h as f32 - 1.;
+            let y = if over >= 0. { over } else { (y1 + by + 1.).min(rows as f32 - h as f32) };
+            stamp_plane(
+                name,
+                k,
+                ((x0 + x1) * 0.5, round_i32(y), 0.6),
+                scale(accent, 0.9 + s.treble * 0.2),
+                plane,
+                &mut scratch,
+                &mut dot,
+            );
+        }
+
+        let hot = mix(GLOW, GLOW_HOT, s.bass * 0.3 + everything * 0.4);
+        self.digits.for_each_cell(|g, x, y| {
+            let d = if x >= 0 && y >= 0 && (x as usize) < cols && (y as usize) < rows { v[y as usize * cols + x as usize] } else { 0. };
+            let (id, color) = if g.away() < 0.6 {
+                let t = (1.15 - d).clamp(0.32, 1.);
+                let id = if d < 0.35 { ids.full } else if d < 0.8 { ids.dark } else { ids.med };
+                (id, scale(mix(SAND_DIM_55, hot, t), glow_beat * (0.92 + g.shade * 0.12)))
+            } else {
+                let glint = (kit.time * 5. + g.phase).sin().max(0.).powi(4);
+                let id = if glint > 0.5 { ids.circle } else { ids.bullet };
+                (id, scale(mix(GLOW, GLOW_HOT, 0.4 + glint * 0.6), 1. + glint * 0.25 + s.treble * 0.1))
+            };
+            dot(x, y, 3.5, id, color, plane, &mut scratch);
+        });
+
+        if let Some(c) = kit.cursor {
+            let rad = (2. + kit.charge * 2.5) * reach;
+            let tone = scale(RIDGE, 0.55);
+            for (dx, dy, id) in [(-1., 0., ids.lparen), (1., 0., ids.rparen)] {
+                dot(round_i32(c.0 + dx * rad * kit.aspect), round_i32(c.1 + dy), 0.4, id, tone, plane, &mut scratch);
+            }
+        }
+
+        if !self.relics.is_empty() && rows >= 24 && cols >= 48 {
+            let found = self.relics.iter().filter(|r| r.found).count();
+            let label = if self.storm > 0. {
+                "SANDSTORM".to_string()
+            } else if found == self.relics.len() {
+                "SITE CLEARED".to_string()
+            } else {
+                format!("RELICS {found}/{}", self.relics.len())
+            };
+            let k = (rows / 70).max(1);
+            let (w, _) = crate::scenes3d::cyber::type_size(&label, k);
+            stamp_plane(
+                &label,
+                k,
+                (2. + w as f32 / 2., 1, 0.2),
+                scale(ACCENT, 0.55 + everything * 0.4),
+                plane,
+                &mut scratch,
+                &mut dot,
+            );
+        }
+
+        {
+            let OverlayScratch { depth, touched, .. } = &mut *scratch;
+            for i in touched.drain(..) {
+                depth[i] = f32::NEG_INFINITY;
+            }
+        }
+
+        let mut emitted = 0usize;
+        for y in 0..rows {
+            if scratch.dirty_rows[y] {
+                scratch.dirty_rows[y] = false;
+                let row_start = y * cols;
+                let mut h = ROW_DIGEST_SEED;
+                let mut count = 0usize;
+                if !any_hi {
+                    for x in 0..cols {
+                        let off = (row_start + x) * 4;
+                        let id = plane.fg[off + 3] as u16;
+                        let (cr, cg, cb) = (plane.fg[off], plane.fg[off + 1], plane.fg[off + 2]);
+                        if id != 0 || (cr | cg | cb) != 0 {
+                            h = row_digest_cell(h, x, cr, cg, cb, id);
+                            count += 1;
+                        }
+                    }
+                } else {
+                    for x in 0..cols {
+                        let cell_i = row_start + x;
+                        let off = cell_i * 4;
+                        let id = (plane.fg[off + 3] as u16) | (((plane.hi[cell_i] >> 1) as u16) << 8);
+                        let (cr, cg, cb) = (plane.fg[off], plane.fg[off + 1], plane.fg[off + 2]);
+                        if id != 0 || (cr | cg | cb) != 0 {
+                            h = row_digest_cell(h, x, cr, cg, cb, id);
+                            count += 1;
+                        }
+                    }
+                }
+                plane.row_digests[y] = row_digest_finish(h, count);
+                emitted += count;
+            } else {
+                emitted += scratch.row_counts[y] as usize;
+            }
+        }
+        plane.glyph_epoch = table.epoch();
+        plane.glyph_count = table.len();
+        Some(plane_print_from_row_digests(&plane.row_digests, emitted, table.epoch()))
     }
 }
 
@@ -980,6 +1610,139 @@ pub(super) mod stills {
             let path = dir.join(format!("{toy}-{kind}-{snap:04.1}s.ppm"));
             std::fs::write(&path, ppm).unwrap();
             println!("STILL {} cells {}", path.display(), cells.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+    use crate::interactive_matrix::Sound;
+
+    #[test]
+    fn excavation_direct_plane_is_bit_exact_with_raster_handoff() {
+        assert_eq!(std::mem::size_of::<SiteCell>(), 16);
+        assert_eq!(SAND_DIM_40, scale(SAND, 0.4));
+        assert_eq!(SAND_DIM_55, scale(SAND, 0.55));
+        assert_eq!(BEDROCK_PEBBLE, scale(BEDROCK, 1.3));
+        for v in [-200.5f32, -2.5, -1.5, -0.5001, -0.5, -0.49999997, -0., 0., 0.49999997, 0.5, 0.5001, 1.5, 2.5, 935.5] {
+            assert_eq!(round_i32(v), v.round() as i32, "round_i32({v})");
+        }
+
+        let (cols, rows) = (160, 48);
+        let mut kit = Kit {
+            cols,
+            rows,
+            aspect: 2.17,
+            dt: 1. / 30.,
+            reach: 1.1,
+            hms: (12, 34, 56),
+            ..Kit::default()
+        };
+        let mut ex = Excavation::new();
+        ex.rng = Rng(0x5eed_c904);
+        ex.resize(&kit);
+
+        let mut same_ref_table = GlyphTable::new();
+        let mut same_plane_table = GlyphTable::new();
+        let _ = GlyphIds::intern(&mut same_ref_table);
+        let _ = GlyphIds::intern(&mut same_plane_table);
+        let mut fresh_table = GlyphTable::new();
+
+        let mut ref_plane = CellPlane::default();
+        let mut same_plane = CellPlane::default();
+        let mut fresh_plane = CellPlane::default();
+        let mut raster = Raster::new(cols, rows);
+
+        let decode = |plane: &CellPlane, table: &GlyphTable| -> Vec<(u8, u8, u8, char)> {
+            let n = plane.cols * plane.rows;
+            let entries = table.entries();
+            (0..n)
+                .map(|i| {
+                    let off = i * 4;
+                    let lo = plane.fg[off + 3] as u16;
+                    let hi = if plane.has_hi { ((plane.hi[i] >> 1) as u16) << 8 } else { 0 };
+                    let id = lo | hi;
+                    let ch = if id == 0 { '\0' } else { entries[(id - 1) as usize].0 };
+                    (plane.fg[off], plane.fg[off + 1], plane.fg[off + 2], ch)
+                })
+                .collect()
+        };
+
+        let half_mask = Arc::new(crate::occlusion::VisibleMask::from_rects(
+            cols,
+            rows,
+            &[[0.1, 0.15, 0.35, 0.6], [0.7, 0.0, 0.25, 0.5]],
+            1,
+        ));
+
+        for frame in 0..45 {
+            kit.time += kit.dt;
+            kit.beat = None;
+            kit.drop = false;
+            kit.shake = false;
+            kit.second = false;
+            kit.last = kit.cursor;
+            match frame {
+                0..=7 => {
+                    kit.cursor = None;
+                    kit.sound = Sound { bass: 0.2, treble: 0.15 };
+                }
+                8..=19 => {
+                    let u = (frame - 8) as f32 / 11.;
+                    kit.cursor = Some((20. + u * 120., 22. + (u * 5.).sin() * 10.));
+                    kit.velocity = (18., 4.);
+                    kit.charge = 0.7;
+                    kit.sound = Sound { bass: 0.55, treble: 0.45 };
+                    if frame == 10 {
+                        kit.beat = Some(1.1);
+                    }
+                }
+                20..=29 => {
+                    let a = (frame - 20) as f32 * 0.55;
+                    kit.cursor = Some((45. + a.cos() * 14., 24. + a.sin() * 7.));
+                    kit.swirl = Some(((45., 24.), 1.8));
+                    if frame == 22 {
+                        kit.drop = true;
+                    }
+                    if frame == 25 {
+                        kit.hms = (12, 34, 57);
+                        kit.second = true;
+                    }
+                }
+                _ => {
+                    kit.swirl = None;
+                    kit.cursor = Some((80., 24.));
+                    kit.sound = Sound { bass: 0.75, treble: 0.6 };
+                    if frame == 35 {
+                        ex.storm = 1.5;
+                    }
+                    if !ex.relics.is_empty() && frame >= 32 {
+                        ex.relics[0].lit = 0.85;
+                        ex.relics[0].found = true;
+                    }
+                }
+            }
+            ex.step(&kit);
+
+            let mask = if (26..=33).contains(&frame) { Some(&half_mask) } else { None };
+            raster.set_mask(mask.cloned());
+            ex.draw(&mut raster, &kit);
+            let ref_print = raster.recycle_visible_to_plane_with_print(&mut ref_plane, &mut same_ref_table);
+
+            let same_print = ex.draw_plane(&kit, mask, &mut same_plane, &mut same_plane_table).unwrap();
+            assert_eq!(same_plane.fg, ref_plane.fg, "raw fg mismatch frame {frame}");
+            assert_eq!(same_plane.has_hi, ref_plane.has_hi, "has_hi mismatch frame {frame}");
+            assert_eq!(same_plane.row_digests, ref_plane.row_digests, "row_digests mismatch frame {frame}");
+            assert_eq!(same_print, ref_print, "print mismatch frame {frame}");
+
+            let fresh_print = ex.draw_plane(&kit, mask, &mut fresh_plane, &mut fresh_table).unwrap();
+            assert_ne!(fresh_print, 0);
+            assert_eq!(
+                decode(&fresh_plane, &fresh_table),
+                decode(&ref_plane, &same_ref_table),
+                "decoded mismatch frame {frame}"
+            );
         }
     }
 }

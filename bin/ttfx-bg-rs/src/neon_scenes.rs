@@ -53,6 +53,8 @@ pub(crate) struct Scene {
     raster: std::cell::RefCell<Option<Raster>>,
     /// World heights do not move until the next three-unit terrain strip.
     terrain: std::cell::RefCell<Option<(i32, [[f32; 21]; 30])>>,
+    /// Cached static Moon sprite cells for `circuit-run`, keyed by `(cols, rows, aspect_bits, cy_bits)`.
+    moon: std::cell::RefCell<Option<((usize, usize, u32, u32), Vec<(i16, i16, char, Color)>)>>,
     /// The last depth lit and its light; a new frame starts it over.
     glow_at: std::cell::Cell<(f32, f32, f32)>,
     /// Whether a pointer is over the scene; it carries a lamp.
@@ -77,6 +79,7 @@ impl Scene {
             serial: rand::random(),
             raster: Default::default(),
             terrain: Default::default(),
+            moon: Default::default(),
             glow_at: std::cell::Cell::new((f32::NAN, 0., 0.)),
             cursor: false,
             ripples: vec![],
@@ -484,6 +487,19 @@ impl Scene {
         let lift = |v: u8| (v as f32 + (255. - v as f32) * energy * 0.55) as u8;
         (lift(base.0), lift(base.1), lift(base.2))
     }
+    #[inline]
+    fn glow_factors(&self, z: f32) -> (f32, f32) {
+        let distance = 0.36 + 0.64 / (1. + z * 0.035);
+        let wave = (0.5 + 0.5 * (z * 0.42 - self.travel * 0.35).cos()).powi(3);
+        let energy = (self.sound.treble * 0.65 + self.sound.bass * wave * 0.7).clamp(0., 1.);
+        (distance * (0.55 + energy * 0.65), energy)
+    }
+    #[inline]
+    fn apply_glow(color: Color, (gain, energy): (f32, f32)) -> Color {
+        let base = scale(color, gain);
+        let lift = |v: u8| (v as f32 + (255. - v as f32) * energy * 0.55) as u8;
+        (lift(base.0), lift(base.1), lift(base.2))
+    }
     fn road(&self, c: &mut Canvas, color: Color, grid: bool) {
         for lane in [-3., -1., 1., 3.] {
             c.line(
@@ -582,11 +598,27 @@ impl Scene {
         if hover.is_some() {
             c.aim = None;
         }
-        for n in (0..17).rev() {
+        #[cfg(test)]
+        if self.exhaustive {
+            self.city_towers_reference(c, phase, first, lit_share, hover);
+            self.city_traffic(c, true);
+            return;
+        }
+        for n in 0..17 {
             let z = 1. + n as f32 * 6. - phase;
             if z < 0.8 {
                 continue;
             }
+            let far = z + 4.5;
+            // Precompute the 6 depth-row glow factors once per depth slot `n`
+            // instead of thrashing `glow_at` (and calling `cosf`) 2,856 times/frame.
+            let glow_z = self.glow_factors(z);
+            let side_wz: [f32; 5] = std::array::from_fn(|win| z + (far - z) * (win as f32 + 0.3) / 5.);
+            let glow_wz: [(f32, f32); 5] = side_wz.map(|wz| self.glow_factors(wz));
+            let base_tower_color = Self::apply_glow((10, 195, 255), glow_z);
+            let zf = z - 0.025;
+            let zf_line = zf - 0.015;
+            let side_span = (far - z) * 0.09;
             for side in [-1., 1.] {
                 let id = (first + n) % 1024;
                 let tower = self
@@ -599,15 +631,13 @@ impl Scene {
                 let x = side * 4.2;
                 let outer = side * (7.5 + (id % 3) as f32);
                 let top = 2.2 - height;
-                let far = z + 4.5;
-                let color = self.glow((10, 195, 255), z);
                 let hot = hover.is_some_and(|h| h.0 == n && h.1 == side);
                 let color = if hot {
                     (235, 250, 255)
                 } else if tower.0 > 0. {
                     scale((120, 235, 255), 0.8 + tower.0 * 0.5)
                 } else {
-                    color
+                    base_tower_color
                 };
                 if hot {
                     // Its name over the roof, as large as the roof allows.
@@ -634,15 +664,20 @@ impl Scene {
                     [(x, 2.2, z), (x, top, z), (x, top, far), (x, 2.2, far)],
                     scale(color, 0.22),
                 );
-                c.face(
-                    [
-                        (x, top, z),
-                        (outer, top, z),
-                        (outer, top, far),
-                        (x, top, far),
-                    ],
-                    scale(color, 0.32),
-                );
+                // When `top <= 0.` and even the far roof edge projects to `<= 0.5`
+                // (above the first scanline `yy = 0.5`), zero edges cross any screen
+                // row, so skipping `c.face` is 100% bit-exact.
+                if top > 0. || c.project_y(top, far) > 0.5 {
+                    c.face(
+                        [
+                            (x, top, z),
+                            (outer, top, z),
+                            (outer, top, far),
+                            (x, top, far),
+                        ],
+                        scale(color, 0.32),
+                    );
+                }
                 for (a, b) in [
                     ((x, 2.2, z), (x, top, z)),
                     ((outer, 2.2, z), (outer, top, z)),
@@ -663,7 +698,21 @@ impl Scene {
                         }),
                     );
                 }
+                // Hoist window X-projections once per tower instead of 14x per floor.
+                let front_x: [(f32, f32); 5] = std::array::from_fn(|win| {
+                    let wx0 = x + (outer - x) * (win as f32 + 0.5) / 5.;
+                    let wx1 = wx0 + (outer - x) * 0.11;
+                    (c.project_x(wx0, zf), c.project_x(wx0 + (wx1 - wx0), zf))
+                });
+                let side_wx = x - side * 0.03;
+                let side_x: [(f32, f32, f32, f32, f32); 5] = std::array::from_fn(|win| {
+                    let wz0 = side_wz[win];
+                    let wz1_raw = wz0 + side_span;
+                    let wz1 = wz0 + (wz1_raw - wz0);
+                    (wz0, wz1, c.project_x(side_wx, wz0), c.project_x(side_wx, wz1), wz0.min(wz1) - 0.015)
+                });
                 let floors = height as usize * 2;
+                let floor_line_color = scale(color, 0.55);
                 for floor in 0..floors {
                     let y = 2. - floor as f32 * 0.48;
                     // A warm pulse climbs the facade on bass, floor by floor.
@@ -674,8 +723,8 @@ impl Scene {
                     } else {
                         0.
                     };
+                    let front_py = c.project_y(y, zf);
                     for win in 0..5 {
-                        let wx = x + (outer - x) * (win as f32 + 0.5) / 5.;
                         let seed = variant((id * 131 + floor * 17 + win * 7) as u32);
                         let lit = seed < lit_share;
                         let light = if hot {
@@ -699,18 +748,20 @@ impl Scene {
                         } else {
                             (12, 28, 55)
                         };
-                        c.line(
-                            (wx, y, z - 0.025),
-                            (wx + (outer - x) * 0.11, y, z - 0.025),
-                            self.glow(light, z),
+                        let (px0, px1) = front_x[win];
+                        c.r.line_with_glyph(
+                            (px0, front_py),
+                            (px1, front_py),
+                            zf_line,
+                            Self::apply_glow(light, glow_z),
+                            true,
                             Some('▬'),
                         );
                     }
-                    c.line((x, y, z), (x, y, far), scale(color, 0.55), None);
+                    c.line((x, y, z), (x, y, far), floor_line_color, None);
                     // The same floor seen on the street-facing wall: windows
                     // along the depth axis, so the facade reads from the road.
                     for win in 0..5 {
-                        let wz = z + (far - z) * (win as f32 + 0.3) / 5.;
                         let seed = variant((id * 131 + floor * 17 + (win + 5) * 7) as u32);
                         let lit = seed < lit_share;
                         let light = if hot {
@@ -733,16 +784,24 @@ impl Scene {
                         } else {
                             (12, 28, 55)
                         };
-                        c.line(
-                            (x - side * 0.03, y, wz),
-                            (x - side * 0.03, y, wz + (far - z) * 0.09),
-                            self.glow(light, wz),
+                        let (wz0, wz1, sx0, sx1, z_line) = side_x[win];
+                        c.r.line_with_glyph(
+                            (sx0, c.project_y(y, wz0)),
+                            (sx1, c.project_y(y, wz1)),
+                            z_line,
+                            Self::apply_glow(light, glow_wz[win]),
+                            true,
                             Some('▬'),
                         );
                     }
                 }
             }
         }
+        self.city_traffic(c, false);
+    }
+    fn city_traffic(&self, c: &mut Canvas, reference: bool) {
+        #[cfg(not(test))]
+        let _ = reference;
         // Traffic ahead: small cars we slowly overtake, each a dark body
         // with a cabin, red tail lamps and a headlight glow on the asphalt.
         for n in 0..8 {
@@ -758,12 +817,19 @@ impl Scene {
                 &[(x - 0.42, 1.52, z), (x + 0.42, 2.16, z), (x - 0.42, 1.52, z + 1.7), (x + 0.42, 2.16, z + 1.7)],
                 || ["CRUISER", "TAXI", "COUPE"][n % 3].into(),
             );
-            c.box3((x - 0.42, 1.8, z), (x + 0.42, 2.16, z + 1.7), body);
-            c.box3(
-                (x - 0.3, 1.52, z + 0.45),
-                (x + 0.3, 1.8, z + 1.2),
-                scale(body, 0.8),
-            );
+            #[cfg(test)]
+            if reference {
+                c.box3_reference((x - 0.42, 1.8, z), (x + 0.42, 2.16, z + 1.7), body);
+                c.box3_reference((x - 0.3, 1.52, z + 0.45), (x + 0.3, 1.8, z + 1.2), scale(body, 0.8));
+            } else {
+                c.box3((x - 0.42, 1.8, z), (x + 0.42, 2.16, z + 1.7), body);
+                c.box3((x - 0.3, 1.52, z + 0.45), (x + 0.3, 1.8, z + 1.2), scale(body, 0.8));
+            }
+            #[cfg(not(test))]
+            {
+                c.box3((x - 0.42, 1.8, z), (x + 0.42, 2.16, z + 1.7), body);
+                c.box3((x - 0.3, 1.52, z + 0.45), (x + 0.3, 1.8, z + 1.2), scale(body, 0.8));
+            }
             let lamp = scale((255, 60, 50), 0.8 + self.sound.bass * 0.4);
             for side in [-1., 1.] {
                 if z > 12. {
@@ -917,7 +983,7 @@ impl Scene {
             *terrain = Some((index, lunar_heights(index)));
         }
         let heights = cached.then(|| &terrain.as_ref().unwrap().1);
-        for n in (-1..28).rev() {
+        for n in -1..28 {
             let raw_z = 1. + n as f32 * 3. - phase;
             let Some((z, far, t)) = lunar_visible_strip(raw_z) else {
                 continue;
@@ -951,47 +1017,97 @@ impl Scene {
                     },
                     0.72 + 0.28 / (1. + z * 0.025),
                 );
-                c.face([a, b, e, d], scale(color, 0.10 + band.abs() as f32 * 0.012));
                 c.line(a, b, color, None);
                 c.line(a, d, scale(color, 0.9), None);
                 c.line(b, d, scale(color, 0.65), None);
+                c.face([a, b, e, d], scale(color, 0.10 + band.abs() as f32 * 0.012));
             }
         }
+        drop(terrain);
         let cx = c.cols as f32 * 0.68;
         let cy = c.horizon_y() - c.rows as f32 * 0.21;
         let radius = c.rows as f32 * 0.16;
         c.offer_screen((cx, cy), (radius * c.aspect, radius), 250., "MOON");
-        // Only the moon's own rectangle: the rest of the sky is not it.
-        let span = |centre: f32, reach: f32, size: usize| {
-            ((centre - reach).floor().max(0.) as usize)..((centre + reach).ceil().max(0.) as usize + 1).min(size)
-        };
-        for y in span(cy, radius, c.rows) {
-            for x in span(cx, radius * c.aspect, c.cols) {
-                let nx = (x as f32 - cx) / (radius * c.aspect);
-                let ny = (y as f32 - cy) / radius;
-                let r2 = nx * nx + ny * ny;
-                if r2 > 1. {
-                    continue;
-                }
-                let surface = (1. - r2).sqrt();
-                let light = (-0.48 * nx - 0.32 * ny + 0.8 * surface).max(0.);
-                let mut shade = 0.28 + 0.72 * light;
-                for (px, py, r) in [
-                    (-0.35, -0.22, 0.22),
-                    (0.25, 0.35, 0.28),
-                    (0.38, -0.42, 0.15),
-                    (-0.55, 0.42, 0.12),
-                ] {
-                    let d = ((nx - px).powi(2) + (ny - py).powi(2)).sqrt() / r;
-                    if d < 1. {
-                        shade *= 0.54 + 0.22 * d;
-                    } else if d < 1.18 {
-                        shade = (shade + 0.15).min(1.);
+        if cached {
+            let key = (c.cols, c.rows, c.aspect.to_bits(), cy.to_bits());
+            let mut moon = self.moon.borrow_mut();
+            if moon.as_ref().is_none_or(|(k, _)| *k != key) {
+                let mut cells = Vec::new();
+                let span = |centre: f32, reach: f32, size: usize| {
+                    (flo(centre - reach).max(0.) as usize)..(cei(centre + reach).max(0.) as usize + 1).min(size)
+                };
+                for y in span(cy, radius, c.rows) {
+                    for x in span(cx, radius * c.aspect, c.cols) {
+                        let nx = (x as f32 - cx) / (radius * c.aspect);
+                        let ny = (y as f32 - cy) / radius;
+                        let r2 = nx * nx + ny * ny;
+                        if r2 > 1. {
+                            continue;
+                        }
+                        let surface = (1. - r2).sqrt();
+                        let light = (-0.48 * nx - 0.32 * ny + 0.8 * surface).max(0.);
+                        let mut shade = 0.28 + 0.72 * light;
+                        for (px, py, r) in [
+                            (-0.35f32, -0.22f32, 0.22f32),
+                            (0.25, 0.35, 0.28),
+                            (0.38, -0.42, 0.15),
+                            (-0.55, 0.42, 0.12),
+                        ] {
+                            let (dx, dy) = (nx - px, ny - py);
+                            let d2 = dx * dx + dy * dy;
+                            let lim = 1.1801 * r;
+                            if d2 < lim * lim {
+                                let d = d2.sqrt() / r;
+                                if d < 1. {
+                                    shade *= 0.54 + 0.22 * d;
+                                } else if d < 1.18 {
+                                    shade = (shade + 0.15).min(1.);
+                                }
+                            }
+                        }
+                        let palette = ['.', ':', 'o', 'O', '0', '@'];
+                        let ch = palette[(shade * 5.).clamp(0., 5.) as usize];
+                        cells.push((x as i16, y as i16, ch, scale((205, 225, 255), shade)));
                     }
                 }
-                let palette = ['.', ':', 'o', 'O', '0', '@'];
-                let ch = palette[(shade * 5.).clamp(0., 5.) as usize];
-                c.r.dot(x as i32, y as i32, 250., ch, scale((205, 225, 255), shade));
+                *moon = Some((key, cells));
+            }
+            for &(x, y, ch, col) in &moon.as_ref().unwrap().1 {
+                c.r.put_in_bounds(y as usize * c.cols + x as usize, 250., ch, col);
+            }
+        } else {
+            // Only the moon's own rectangle: the rest of the sky is not it.
+            let span = |centre: f32, reach: f32, size: usize| {
+                ((centre - reach).floor().max(0.) as usize)..((centre + reach).ceil().max(0.) as usize + 1).min(size)
+            };
+            for y in span(cy, radius, c.rows) {
+                for x in span(cx, radius * c.aspect, c.cols) {
+                    let nx = (x as f32 - cx) / (radius * c.aspect);
+                    let ny = (y as f32 - cy) / radius;
+                    let r2 = nx * nx + ny * ny;
+                    if r2 > 1. {
+                        continue;
+                    }
+                    let surface = (1. - r2).sqrt();
+                    let light = (-0.48 * nx - 0.32 * ny + 0.8 * surface).max(0.);
+                    let mut shade = 0.28 + 0.72 * light;
+                    for (px, py, r) in [
+                        (-0.35, -0.22, 0.22),
+                        (0.25, 0.35, 0.28),
+                        (0.38, -0.42, 0.15),
+                        (-0.55, 0.42, 0.12),
+                    ] {
+                        let d = ((nx - px).powi(2) + (ny - py).powi(2)).sqrt() / r;
+                        if d < 1. {
+                            shade *= 0.54 + 0.22 * d;
+                        } else if d < 1.18 {
+                            shade = (shade + 0.15).min(1.);
+                        }
+                    }
+                    let palette = ['.', ':', 'o', 'O', '0', '@'];
+                    let ch = palette[(shade * 5.).clamp(0., 5.) as usize];
+                    c.r.dot(x as i32, y as i32, 250., ch, scale((205, 225, 255), shade));
+                }
             }
         }
         for i in 0..55 {
@@ -1253,6 +1369,128 @@ impl Scene {
             }
         }
     }
+    #[cfg(test)]
+    fn city_towers_reference(
+        &self,
+        c: &mut Canvas,
+        phase: f32,
+        first: usize,
+        lit_share: f32,
+        hover: Option<(usize, f32, f32)>,
+    ) {
+        for n in (0..17).rev() {
+            let z = 1. + n as f32 * 6. - phase;
+            if z < 0.8 {
+                continue;
+            }
+            for side in [-1., 1.] {
+                let id = (first + n) % 1024;
+                let tower = self
+                    .accents
+                    .iter()
+                    .filter(|a| a.side == side && (a.z - z).abs() < 3.)
+                    .map(|a| (arrival_visibility(a.z, 64., 44.), a.height))
+                    .fold((0., 0.), |m: (f32, f32), v| if v.0 > m.0 { v } else { m });
+                let height = 4. + ((id * 37 + if side < 0. { 3 } else { 0 }) % 7) as f32;
+                let x = side * 4.2;
+                let outer = side * (7.5 + (id % 3) as f32);
+                let top = 2.2 - height;
+                let far = z + 4.5;
+                let color = self.glow((10, 195, 255), z);
+                let hot = hover.is_some_and(|h| h.0 == n && h.1 == side);
+                let color = if hot {
+                    (235, 250, 255)
+                } else if tower.0 > 0. {
+                    scale((120, 235, 255), 0.8 + tower.0 * 0.5)
+                } else {
+                    color
+                };
+                if hot {
+                    let (a, b) = (c.project((x, top, z)), c.project((outer, top, z)));
+                    let label = format!("TOWER {id:03}");
+                    let (l, r) = (a.0.min(b.0).max(0.), a.0.max(b.0).min(c.cols as f32));
+                    let room = ((r - l) * 1.3).max(c.cols as f32 * 0.12);
+                    let k = (1..=(c.rows / 40).max(1))
+                        .rev()
+                        .find(|&k| crate::scenes3d::cyber::type_size(&label, k).0 as f32 <= room)
+                        .unwrap_or(1);
+                    let (w, h) = crate::scenes3d::cyber::type_size(&label, k);
+                    let at = ((l + r) * 0.5 - w as f32 * 0.5).clamp(1., (c.cols as f32 - w as f32 - 1.).max(1.)) as i32;
+                    let lift = (a.1.min(b.1) - h as f32 - 1.).round() as i32;
+                    let tint = scale((150, 240, 255), 0.85 + self.sound.bass * 0.3);
+                    crate::scenes3d::cyber::pixel_text(&mut c.r, (c.cols, c.rows), (at, lift.max(0), 0.4), &label, k, tint);
+                }
+                c.face_reference([(x, 2.2, z), (outer, 2.2, z), (outer, top, z), (x, top, z)], scale(color, 0.12));
+                c.face_reference([(x, 2.2, z), (x, top, z), (x, top, far), (x, 2.2, far)], scale(color, 0.22));
+                c.face_reference([(x, top, z), (outer, top, z), (outer, top, far), (x, top, far)], scale(color, 0.32));
+                for (a, b) in [
+                    ((x, 2.2, z), (x, top, z)),
+                    ((outer, 2.2, z), (outer, top, z)),
+                    ((x, top, z), (outer, top, z)),
+                    ((x, top, z), (x, top, far)),
+                    ((outer, top, z), (outer, top, far)),
+                    ((x, top, far), (outer, top, far)),
+                    ((x, 2.2, z), (x, 2.2, far)),
+                ] {
+                    c.line_reference(
+                        a,
+                        b,
+                        color,
+                        Some(if (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() > 0.5 { '▌' } else { '▬' }),
+                    );
+                }
+                let floors = height as usize * 2;
+                for floor in 0..floors {
+                    let y = 2. - floor as f32 * 0.48;
+                    let climb = (floor as f32 / floors as f32 - (self.time * 1.4).fract()).rem_euclid(1.);
+                    let pulse = if climb < 0.18 { (1. - climb / 0.18) * self.sound.bass } else { 0. };
+                    for win in 0..5 {
+                        let wx = x + (outer - x) * (win as f32 + 0.5) / 5.;
+                        let seed = variant((id * 131 + floor * 17 + win * 7) as u32);
+                        let lit = seed < lit_share;
+                        let light = if hot {
+                            let scan = (floor as f32 / floors as f32 - (self.time * 0.9).fract()).abs() < 0.1;
+                            if scan { (255, 255, 255) } else { scale((120, 230, 255), 0.85 + self.sound.treble * 0.3) }
+                        } else if tower.0 > 0. {
+                            let on = if tower.1 < 0.5 { (255, 190, 70) } else { (200, 240, 255) };
+                            scale(on, 0.45 + tower.0 * 0.75)
+                        } else if lit {
+                            let warm = seed * 6. % 1. < 0.22 + self.sound.bass * 0.4;
+                            let base = if warm { (255, 185, 35) } else { (25, 130, 210) };
+                            scale(base, 0.7 + self.sound.treble * 0.5 + pulse * 0.6)
+                        } else if pulse > 0.05 {
+                            scale((255, 150, 40), pulse * 0.9)
+                        } else {
+                            (12, 28, 55)
+                        };
+                        c.line_reference((wx, y, z - 0.025), (wx + (outer - x) * 0.11, y, z - 0.025), self.glow(light, z), Some('▬'));
+                    }
+                    c.line_reference((x, y, z), (x, y, far), scale(color, 0.55), None);
+                    for win in 0..5 {
+                        let wz = z + (far - z) * (win as f32 + 0.3) / 5.;
+                        let seed = variant((id * 131 + floor * 17 + (win + 5) * 7) as u32);
+                        let lit = seed < lit_share;
+                        let light = if hot {
+                            let scan = (floor as f32 / floors as f32 - (self.time * 0.9).fract()).abs() < 0.1;
+                            if scan { (255, 255, 255) } else { scale((120, 230, 255), 0.85 + self.sound.treble * 0.3) }
+                        } else if tower.0 > 0. {
+                            let on = if tower.1 < 0.5 { (255, 190, 70) } else { (200, 240, 255) };
+                            scale(on, 0.45 + tower.0 * 0.75)
+                        } else if lit {
+                            let warm = seed * 6. % 1. < 0.22 + self.sound.bass * 0.4;
+                            let base = if warm { (255, 185, 35) } else { (25, 130, 210) };
+                            scale(base, 0.7 + self.sound.treble * 0.5 + pulse * 0.6)
+                        } else if pulse > 0.05 {
+                            scale((255, 150, 40), pulse * 0.9)
+                        } else {
+                            (12, 28, 55)
+                        };
+                        c.line_reference((x - side * 0.03, y, wz), (x - side * 0.03, y, wz + (far - z) * 0.09), self.glow(light, wz), Some('▬'));
+                    }
+                }
+            }
+        }
+    }
 }
 // Keep the foreground strip until its far edge passes the near plane.
 // Dropping it when only the near edge crossed produced holes in the floor.
@@ -1310,6 +1548,79 @@ fn scale(c: Color, k: f32) -> Color {
         (c.1 as f32 * k).clamp(0., 255.) as i32 as u8,
         (c.2 as f32 * k).clamp(0., 255.) as i32 as u8,
     )
+}
+/// `floor` without libm (`floorf` is a function call per coordinate on baseline x86-64).
+#[inline]
+fn flo(x: f32) -> f32 {
+    if !(x.abs() < 8_388_608.0) {
+        return x;
+    }
+    let i = x as i32 as f32;
+    if i > x { i - 1. } else { i }
+}
+/// `ceil` without libm, as `flo`.
+#[inline]
+fn cei(x: f32) -> f32 {
+    if !(x.abs() < 8_388_608.0) {
+        return x;
+    }
+    let i = x as i32 as f32;
+    if i < x { i + 1. } else { i }
+}
+/// Exact IEEE-754 `[1. / v[0], 1. / v[1], 1. / v[2], 1. / v[3]]` in one SIMD `divps`.
+#[inline]
+fn recip4_exact(v: [f32; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let one = _mm_set1_ps(1.0);
+        let den = _mm_loadu_ps(v.as_ptr());
+        let res = _mm_div_ps(one, den);
+        let mut out = [0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), res);
+        out
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let one = vdupq_n_f32(1.0);
+        let den = vld1q_f32(v.as_ptr());
+        let res = vdivq_f32(one, den);
+        let mut out = [0f32; 4];
+        vst1q_f32(out.as_mut_ptr(), res);
+        out
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        [1. / v[0], 1. / v[1], 1. / v[2], 1. / v[3]]
+    }
+}
+#[inline]
+fn div2_by_z(nx: f32, ny: f32, z: f32) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let num = _mm_set_ps(0., 0., ny, nx);
+        let den = _mm_set1_ps(z);
+        let res = _mm_div_ps(num, den);
+        let mut out = [0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), res);
+        (out[0], out[1])
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use std::arch::aarch64::*;
+        let num = vld1_f32([nx, ny].as_ptr());
+        let den = vdup_n_f32(z);
+        let res = vdiv_f32(num, den);
+        let mut out = [0f32; 2];
+        vst1_f32(out.as_mut_ptr(), res);
+        (out[0], out[1])
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        (nx / z, ny / z)
+    }
 }
 struct Canvas {
     r: Raster,
@@ -1386,19 +1697,34 @@ impl Canvas {
                 0.43
             } + self.gaze.1 * 0.025)
     }
+    #[inline]
+    fn project_x(&self, x: f32, z: f32) -> f32 {
+        let f = self.rows as f32 * 0.78;
+        self.cols as f32 * 0.5 + (x - self.gaze.0 * 0.4) * f * self.aspect / z
+    }
+    #[inline]
+    fn project_y(&self, y: f32, z: f32) -> f32 {
+        let f = self.rows as f32 * 0.78;
+        self.horizon_y()
+            + (y + if self.style == Style::Circuit {
+                1.3
+            } else {
+                0.
+            }) * f
+                / z
+    }
+    #[inline]
     fn project(&self, p: P) -> (f32, f32) {
         let (x, y, z) = p;
         let f = self.rows as f32 * 0.78;
-        (
-            self.cols as f32 * 0.5 + (x - self.gaze.0 * 0.4) * f * self.aspect / z,
-            self.horizon_y()
-                + (y + if self.style == Style::Circuit {
-                    1.3
-                } else {
-                    0.
-                }) * f
-                    / z,
-        )
+        let nx = (x - self.gaze.0 * 0.4) * f * self.aspect;
+        let ny = (y + if self.style == Style::Circuit {
+            1.3
+        } else {
+            0.
+        }) * f;
+        let (dx, dy) = div2_by_z(nx, ny, z);
+        (self.cols as f32 * 0.5 + dx, self.horizon_y() + dy)
     }
     fn line(&mut self, a: P, b: P, color: Color, glyph: Option<char>) {
         if a.2 < 0.6 || b.2 < 0.6 {
@@ -1406,6 +1732,49 @@ impl Canvas {
         }
         // Subdivide depth-varying edges so a near endpoint cannot occlude
         // an entire distant road segment. Constant-depth edges remain one call.
+        let count = cei((a.2 - b.2).abs() / 0.8).clamp(1., 128.) as usize;
+        if count == 1 {
+            let q = (a.0 + (b.0 - a.0), a.1 + (b.1 - a.1), a.2 + (b.2 - a.2));
+            self.r.line_with_glyph(
+                self.project(a),
+                self.project(q),
+                a.2.min(q.2) - 0.015,
+                color,
+                true,
+                glyph,
+            );
+            return;
+        }
+        let mix = |t: f32| {
+            (
+                a.0 + (b.0 - a.0) * t,
+                a.1 + (b.1 - a.1) * t,
+                a.2 + (b.2 - a.2) * t,
+            )
+        };
+        let mut p = mix(0.);
+        let mut sp = self.project(p);
+        let denom = count as f32;
+        for i in 0..count {
+            let q = mix((i + 1) as f32 / denom);
+            let sq = self.project(q);
+            self.r.line_with_glyph(
+                sp,
+                sq,
+                p.2.min(q.2) - 0.015,
+                color,
+                true,
+                glyph,
+            );
+            p = q;
+            sp = sq;
+        }
+    }
+    #[cfg(test)]
+    fn line_reference(&mut self, a: P, b: P, color: Color, glyph: Option<char>) {
+        if a.2 < 0.6 || b.2 < 0.6 {
+            return;
+        }
         let count = ((a.2 - b.2).abs() / 0.8).ceil().clamp(1., 128.) as usize;
         let mix = |t: f32| {
             (
@@ -1417,7 +1786,7 @@ impl Canvas {
         for i in 0..count {
             let p = mix(i as f32 / count as f32);
             let q = mix((i + 1) as f32 / count as f32);
-            self.r.line_with_glyph(
+            self.r.line_with_glyph_reference(
                 self.project(p),
                 self.project(q),
                 p.2.min(q.2) - 0.015,
@@ -1438,13 +1807,26 @@ impl Canvas {
             b,
             (a.0, b.1, b.2),
         ];
-        for (ids, k) in [
-            ([0, 1, 2, 3], 0.25),
-            ([0, 4, 5, 1], 0.40),
-            ([0, 3, 7, 4], 0.16),
-            ([1, 5, 6, 2], 0.32),
-        ] {
-            self.face(ids.map(|i| p[i]), scale(color, k));
+        // Front (`[0,1,2,3]`, constant-z rect fast path) and top (`[0,4,5,1]`)
+        // stamp near depth first. Back-facing `-x`/`+x` walls whose far edge
+        // projects strictly inside the front face are 100% occluded (bit-exact);
+        // partially protruding ones pre-1/z reject interior cells in `face`.
+        self.face([p[0], p[1], p[2], p[3]], scale(color, 0.25));
+        self.face([p[0], p[4], p[5], p[1]], scale(color, 0.40));
+        let enclosed = |this: &Self, far_top: P, far_bot: P, qx0: f32, qx1: f32, qy0: f32, qy1: f32| {
+            let qt = this.project(far_top);
+            let qb = this.project(far_bot);
+            qt.0 >= qx0 + 1. && qt.0 <= qx1 - 1. && qt.1.min(qb.1) >= qy0 + 1. && qt.1.max(qb.1) <= qy1 - 1.
+        };
+        let (q0, q2) = (self.project(p[0]), self.project(p[2]));
+        let (qx0, qx1) = (q0.0.min(q2.0), q0.0.max(q2.0));
+        let (qy0, qy1) = (q0.1.min(q2.1), q0.1.max(q2.1));
+        let front_nearer = a.2 <= b.2 && a.2 >= 0.6;
+        if !(front_nearer && enclosed(self, p[4], p[7], qx0, qx1, qy0, qy1)) {
+            self.face([p[0], p[3], p[7], p[4]], scale(color, 0.16));
+        }
+        if !(front_nearer && enclosed(self, p[5], p[6], qx0, qx1, qy0, qy1)) {
+            self.face([p[1], p[5], p[6], p[2]], scale(color, 0.32));
         }
         for (a, b) in [
             (0, 1),
@@ -1463,32 +1845,140 @@ impl Canvas {
             self.line(p[a], p[b], color, None);
         }
     }
+    #[cfg(test)]
+    fn box3_reference(&mut self, a: P, b: P, color: Color) {
+        let p = [
+            a,
+            (b.0, a.1, a.2),
+            (b.0, b.1, a.2),
+            (a.0, b.1, a.2),
+            (a.0, a.1, b.2),
+            (b.0, a.1, b.2),
+            b,
+            (a.0, b.1, b.2),
+        ];
+        for (ids, k) in [
+            ([0, 1, 2, 3], 0.25),
+            ([0, 4, 5, 1], 0.40),
+            ([0, 3, 7, 4], 0.16),
+            ([1, 5, 6, 2], 0.32),
+        ] {
+            self.face_reference(ids.map(|i| p[i]), scale(color, k));
+        }
+        for (a, b) in [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ] {
+            self.line_reference(p[a], p[b], color, None);
+        }
+    }
     fn face(&mut self, p: [P; 4], color: Color) {
-        if p.iter().any(|p| p.2 < 0.6) {
+        if self.cols == 0 || self.rows == 0 || p.iter().any(|p| p.2 < 0.6) {
             return;
         }
         let q = p.map(|p| self.project(p));
+        let ch = if self.solid_body { '▓' } else { '▪' };
         let cross = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {
             (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
         };
-        // Both triangles of the quad, with what each cell would recompute.
+        // Fast path: constant-depth axis-aligned screen rectangle (front facades, box fronts).
+        let z0 = p[0].2;
+        if p[1].2 == z0 && p[2].2 == z0 && p[3].2 == z0 {
+            let rect_h = q[0].1 == q[1].1 && q[2].1 == q[3].1 && q[0].0 == q[3].0 && q[1].0 == q[2].0;
+            let rect_v = q[0].0 == q[1].0 && q[2].0 == q[3].0 && q[0].1 == q[3].1 && q[1].1 == q[2].1;
+            if rect_h || rect_v {
+                let (qx_lo, qx_hi) = (q[0].0.min(q[2].0), q[0].0.max(q[2].0));
+                let (qy_lo, qy_hi) = (q[0].1.min(q[2].1), q[0].1.max(q[2].1));
+                if (qx_hi - qx_lo) * (qy_hi - qy_lo) < 0.00001 {
+                    return;
+                }
+                let mut y0 = flo(qy_lo).max(0.) as usize;
+                let mut y1 = cei(qy_hi.max(0.)).min(self.rows as f32) as usize;
+                while y0 < y1 && !((y0 as f32 + 0.5) >= qy_lo && (y0 as f32 + 0.5) < qy_hi) {
+                    y0 += 1;
+                }
+                while y0 < y1 && !(((y1 - 1) as f32 + 0.5) >= qy_lo && ((y1 - 1) as f32 + 0.5) < qy_hi) {
+                    y1 -= 1;
+                }
+                if y0 >= y1 {
+                    return;
+                }
+                let mut x0 = flo(qx_lo).max(0.) as usize;
+                let mut x1 = cei(qx_hi.max(0.)).min(self.cols as f32) as usize;
+                let tris = [[0, 1, 2], [0, 2, 3]].map(|ids| {
+                    let [a, b, c] = ids.map(|i| q[i]);
+                    (a, b, c, cross(a, b, c).recip())
+                });
+                let yy = y0 as f32 + 0.5;
+                let hits_x = |x: usize| {
+                    let pt = (x as f32 + 0.5, yy);
+                    tris.iter().any(|&(a, b, c, inv_a)| {
+                        let u = cross(pt, b, c) * inv_a;
+                        let v = cross(a, pt, c) * inv_a;
+                        let w = 1. - u - v;
+                        u >= -0.001 && v >= -0.001 && w >= -0.001
+                    })
+                };
+                while x0 < x1 && !hits_x(x0) {
+                    x0 += 1;
+                }
+                while x0 < x1 && !hits_x(x1 - 1) {
+                    x1 -= 1;
+                }
+                self.r.fill_rect(x0..x1, y0..y1, z0, ch, color);
+                return;
+            }
+        }
+        // General quad: affine triangle spans per scanline with pre-1/z depth reject.
+        struct TriSetup {
+            a: (f32, f32),
+            b: (f32, f32),
+            c: (f32, f32),
+            usable: bool,
+            per_area: f32,
+            inverse: [f32; 3],
+            inv_du: f32,
+            inv_dv: f32,
+            inv_dw: f32,
+        }
         let triangles = [[0, 1, 2], [0, 2, 3]].map(|ids| {
             let [a, b, c] = ids.map(|i| q[i]);
             let area = cross(a, b, c);
-            (a, b, c, area.abs() >= 0.00001, area.recip(), ids.map(|i| p[i].2.recip()))
+            let usable = area.abs() >= 0.00001;
+            let per_area = if usable { area.recip() } else { 0. };
+            let du = (b.1 - c.1) * per_area;
+            let dv = (c.1 - a.1) * per_area;
+            let dw = -du - dv;
+            TriSetup {
+                a,
+                b,
+                c,
+                usable,
+                per_area,
+                inverse: ids.map(|i| p[i].2.recip()),
+                inv_du: if du.abs() >= 1e-12 { 1. / du } else { 0. },
+                inv_dv: if dv.abs() >= 1e-12 { 1. / dv } else { 0. },
+                inv_dw: if dw.abs() >= 1e-12 { 1. / dw } else { 0. },
+            }
         });
-        let lo = q
-            .iter()
-            .map(|p| p.1)
-            .fold(f32::INFINITY, f32::min)
-            .floor()
-            .max(0.) as usize;
-        let hi = q
-            .iter()
-            .map(|p| p.1)
-            .fold(0., f32::max)
-            .ceil()
-            .min(self.rows as f32) as usize;
+        if !triangles[0].usable && !triangles[1].usable {
+            return;
+        }
+        let min_y = q[0].1.min(q[1].1).min(q[2].1).min(q[3].1);
+        let max_y = q[0].1.max(q[1].1).max(q[2].1).max(q[3].1).max(0.);
+        let lo = flo(min_y).max(0.) as usize;
+        let hi = cei(max_y).min(self.rows as f32) as usize;
+        let has_mask = self.r.has_mask();
         for y in lo..hi {
             let yy = y as f32 + 0.5;
             let (mut low, mut high, mut hits) = (f32::INFINITY, f32::NEG_INFINITY, 0);
@@ -1504,21 +1994,122 @@ impl Canvas {
             if hits < 2 {
                 continue;
             }
-            let left = low.floor().max(0.) as usize;
-            let right = high.ceil().min(self.cols as f32) as usize;
-            for x in left..right {
-                let point = (x as f32 + 0.5, yy);
-                for &(a, b, c, usable, per_area, inverse) in &triangles {
-                    if !usable {
-                        continue;
+            let left = flo(low).max(0.) as usize;
+            let right = cei(high.max(0.)).min(self.cols as f32) as usize;
+            if left >= right {
+                continue;
+            }
+            let row_off = self.r.row_offset(y);
+            let mut hit0_lo = usize::MAX;
+            let mut hit0_hi = 0usize;
+            for (ti, tri) in triangles.iter().enumerate() {
+                if !tri.usable {
+                    continue;
+                }
+                let (a, b, c) = (tri.a, tri.b, tri.c);
+                let dcy = c.1 - yy;
+                let dby = b.1 - yy;
+                let dcay = c.1 - a.1;
+                let day_ca = (yy - a.1) * (c.0 - a.0);
+                let u0 = (b.0 * dcy - dby * c.0) * tri.per_area;
+                let v0 = (-a.0 * dcay - day_ca) * tri.per_area;
+                let w0 = 1. - u0 - v0;
+                let (mut sx0, mut sx1) = (left as f32 + 0.5, (right - 1) as f32 + 0.5);
+                for (val0, inv_s) in [(u0, tri.inv_du), (v0, tri.inv_dv), (w0, tri.inv_dw)] {
+                    if inv_s == 0. {
+                        if val0 < -0.002 {
+                            sx1 = f32::NEG_INFINITY;
+                        }
+                    } else if inv_s > 0. {
+                        sx0 = sx0.max((-0.002 - val0) * inv_s);
+                    } else {
+                        sx1 = sx1.min((-0.002 - val0) * inv_s);
                     }
-                    let u = cross(point, b, c) * per_area;
-                    let v = cross(a, point, c) * per_area;
+                }
+                if !(sx0 <= sx1) {
+                    continue;
+                }
+                let xa_raw = (flo(sx0 - 0.501) as i64).max(left as i64) as usize;
+                let xb_raw = (cei(sx1 - 0.499) as i64).min(right as i64 - 1);
+                if xb_raw < xa_raw as i64 {
+                    continue;
+                }
+                let mut xa = xa_raw;
+                let mut xb = xb_raw as usize;
+                let bary = |x: usize| {
+                    let px = x as f32 + 0.5;
+                    let u = ((b.0 - px) * dcy - dby * (c.0 - px)) * tri.per_area;
+                    let v = ((px - a.0) * dcay - day_ca) * tri.per_area;
                     let w = 1. - u - v;
-                    if u >= -0.001 && v >= -0.001 && w >= -0.001 {
-                        let z = 1. / (u * inverse[0] + v * inverse[1] + w * inverse[2]);
-                        self.r.dot(x as i32, y as i32, z, if self.solid_body { '▓' } else { '▪' }, color);
-                        break;
+                    (u, v, w)
+                };
+                let inside_x = |x: usize| {
+                    let (u, v, w) = bary(x);
+                    u >= -0.001 && v >= -0.001 && w >= -0.001
+                };
+                while xa <= xb && !inside_x(xa) {
+                    xa += 1;
+                }
+                if xa > xb {
+                    continue;
+                }
+                while xb > xa && !inside_x(xb) {
+                    xb -= 1;
+                }
+                if ti == 0 {
+                    hit0_lo = xa;
+                    hit0_hi = xb;
+                }
+                // Sub-ranges of `xa..=xb` not already claimed by triangle 0 (`break;` parity).
+                let mut spans = [(0usize, 0usize); 2];
+                let mut n_spans = 0usize;
+                if ti == 1 && hit0_lo <= hit0_hi {
+                    if xa < hit0_lo {
+                        spans[n_spans] = (xa, xb.min(hit0_lo - 1));
+                        n_spans += 1;
+                    }
+                    if xb > hit0_hi {
+                        spans[n_spans] = (xa.max(hit0_hi + 1), xb);
+                        n_spans += 1;
+                    }
+                } else {
+                    spans[0] = (xa, xb);
+                    n_spans = 1;
+                }
+                let inv = tri.inverse;
+                let inv_z_at = |x: usize| {
+                    let (u, v, w) = bary(x);
+                    u * inv[0] + v * inv[1] + w * inv[2]
+                };
+                for &(s0, s1) in &spans[..n_spans] {
+                    if !has_mask {
+                        let mut x = s0;
+                        while x + 3 <= s1 {
+                            let izs = [inv_z_at(x), inv_z_at(x + 1), inv_z_at(x + 2), inv_z_at(x + 3)];
+                            let base_idx = row_off + x;
+                            if !self.r.all_occluded_by_depth_4(base_idx, izs) {
+                                let zs = recip4_exact(izs);
+                                self.r.put_unmasked_4(base_idx, zs, ch, color);
+                            }
+                            x += 4;
+                        }
+                        while x <= s1 {
+                            let inv_z = inv_z_at(x);
+                            let idx = row_off + x;
+                            if !(inv_z > 0. && inv_z * self.r.depth_at(idx) <= 0.999999) {
+                                self.r.put_unmasked(idx, 1. / inv_z, ch, color);
+                            }
+                            x += 1;
+                        }
+                    } else {
+                        for x in s0..=s1 {
+                            let inv_z = inv_z_at(x);
+                            let idx = row_off + x;
+                            if inv_z > 0. && inv_z * self.r.depth_at(idx) <= 0.999999 {
+                                continue;
+                            }
+                            self.r.put_in_bounds(idx, 1. / inv_z, ch, color);
+                        }
                     }
                 }
             }
@@ -2342,6 +2933,93 @@ mod tests {
             a.draw(174, 50, 1.75, &mut f);
             assert!(!frames.contains(&f));
             frames.push(f);
+        }
+    }
+
+    #[test]
+    fn cycle9_neon_city_and_circuit_run_preserve_bit_exact_parity() {
+        // 1. Expanded `Canvas::face` + `Canvas::line` + `Canvas::box3` bit-exactness,
+        // including constant-z axis-aligned rects, overlapping depth-rejected quads,
+        // and active occlusion masks.
+        let mask = std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(
+            240,
+            72,
+            &[[0.2, 0.15, 0.35, 0.55]],
+            1,
+        ));
+        for masked in [false, true] {
+            let make = || {
+                let mut r = Raster::new(240, 72);
+                if masked {
+                    r.set_mask(Some(mask.clone()));
+                }
+                Canvas {
+                    r,
+                    cols: 240,
+                    rows: 72,
+                    aspect: 2.17,
+                    gaze: (0.25, -0.3),
+                    style: Style::City,
+                    solid_body: false,
+                    aim: None,
+                    focus: None,
+                }
+            };
+            let (mut fast, mut slow) = (make(), make());
+            for &(a, b, col) in &[
+                ((-2.12, 1.8, 4.2), (-1.28, 2.16, 5.9), (120, 150, 220)),
+                ((1.28, 1.52, 3.1), (2.12, 2.16, 4.8), (210, 110, 180)),
+                ((3.4, -2.4, 8.0), (4.8, -0.6, 8.6), (255, 110, 175)),
+                ((-4.2, -3.2, 4.0), (-3.6, 2.2, 4.7), (100, 255, 180)),
+                ((3.6, -3.2, 4.0), (4.2, 2.2, 4.7), (100, 255, 180)),
+            ] {
+                fast.box3(a, b, col);
+                slow.box3_reference(a, b, col);
+            }
+            for &(quad, col) in &[
+                ([(4.2, 2.2, 5.), (8.5, 2.2, 5.), (8.5, -4., 5.), (4.2, -4., 5.)], (20, 40, 60)),
+                ([(4.2, 2.2, 11.), (8.5, 2.2, 11.), (8.5, -5., 11.), (4.2, -5., 11.)], (30, 50, 70)),
+                ([(4.2, 2.2, 5.), (4.2, -4., 5.), (4.2, -4., 9.5), (4.2, 2.2, 9.5)], (40, 80, 110)),
+                ([(-4.2, 2.2, 6.), (-1.5, 1.4, 6.), (-1.8, 0.8, 9.), (-4.2, 1.9, 9.)], (50, 180, 90)),
+            ] {
+                fast.face(quad, col);
+                slow.face_reference(quad, col);
+            }
+            let (mut fa, mut fb) = (vec![], vec![]);
+            fast.r.finish(&mut fa);
+            slow.r.finish(&mut fb);
+            assert_eq!(fa, fb, "Canvas primitives masked={masked}");
+        }
+
+        // 2. Full-scene bit-exactness on `neon-city` and `circuit-run` against the
+        // exhaustive pre-Cycle-9 reference across cursor hover, beats, and accents.
+        for style in [Style::City, Style::Circuit] {
+            for (cols, rows) in [(203, 61), (355, 83)] {
+                let mut fast = Scene::new(style);
+                let mut slow = Scene::new(style);
+                fast.serial = 0x9c09_5eed;
+                slow.serial = fast.serial;
+                slow.exhaustive = true;
+                let (mut a, mut b) = (vec![], vec![]);
+                for frame in 0..36 {
+                    let pointer = match frame % 3 {
+                        0 => None,
+                        1 => Some((0.14, 0.44)),
+                        _ => Some((0.68, 0.25)),
+                    };
+                    let sound = if frame % 6 == 0 {
+                        Sound { bass: 0.92, treble: 0.7 }
+                    } else {
+                        Sound { bass: 0.35, treble: 0.4 }
+                    };
+                    fast.step(1. / 30., pointer, sound);
+                    slow.step(1. / 30., pointer, sound);
+                    let pa = fast.draw_with_print(cols, rows, 2.17, &mut a);
+                    let pb = slow.draw_with_print(cols, rows, 2.17, &mut b);
+                    assert_eq!(a, b, "{style:?} {cols}x{rows} frame {frame}");
+                    assert_eq!(pa, pb, "{style:?} {cols}x{rows} print frame {frame}");
+                }
+            }
         }
     }
 }

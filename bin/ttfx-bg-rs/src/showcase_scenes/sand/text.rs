@@ -11,6 +11,15 @@ use std::f32::consts::TAU;
 
 type Color = (u8, u8, u8);
 
+/// `v.round() as i32` without a `libm` `roundf` call: exact IEEE-754 half-way
+/// away-from-zero rounding for cell coordinates (`|v| < 2^23`).
+#[inline]
+pub(super) fn round_i32(v: f32) -> i32 {
+    let i = v as i32;
+    let r = v - i as f32;
+    i + i32::from(r >= 0.5) - i32::from(r <= -0.5)
+}
+
 pub(super) struct Grain {
     pub x: f32,
     pub y: f32,
@@ -31,8 +40,9 @@ impl Grain {
     pub fn away(&self) -> f32 {
         (self.x - self.home.0).abs() + (self.y - self.home.1).abs()
     }
+    #[inline]
     pub fn cell(&self) -> (i32, i32) {
-        (self.x.round() as i32, self.y.round() as i32)
+        (round_i32(self.x), round_i32(self.y))
     }
 }
 
@@ -237,12 +247,21 @@ impl SandText {
         }
     }
     /// Paint each grain in the toy's look; None leaves it out.
+    #[inline]
     pub fn draw(&self, r: &mut Raster, z: f32, mut paint: impl FnMut(&Grain) -> Option<(char, Color)>) {
         for g in &self.grains {
             if let Some((ch, color)) = paint(g) {
                 let (x, y) = g.cell();
                 r.dot(x, y, z, ch, color);
             }
+        }
+    }
+    /// Visit each grain alongside its pre-rounded cell `(x, y)` once.
+    #[inline]
+    pub fn for_each_cell(&self, mut f: impl FnMut(&Grain, i32, i32)) {
+        for g in &self.grains {
+            let (x, y) = g.cell();
+            f(g, x, y);
         }
     }
 }

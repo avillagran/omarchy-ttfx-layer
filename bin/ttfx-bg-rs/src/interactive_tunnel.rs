@@ -517,9 +517,16 @@ fn clip_span_general(a: (f32, f32), d: (f32, f32), right: f32, bottom: f32) -> (
 
 /// `v.round()` for what a clipped line walks: nothing below zero. Generic
 /// x86-64 has no rounding instruction, so `round` is a call per cell.
+#[inline]
 fn nearest(v: f32) -> usize {
     let whole = v as usize;
     whole + usize::from(v - whole as f32 >= 0.5)
+}
+/// `v.ceil() as usize` for finite `v >= 0.` without a `libm` `ceilf` call.
+#[inline]
+fn cei_nonneg(v: f32) -> usize {
+    let whole = v as usize;
+    whole + usize::from((whole as f32) < v)
 }
 #[derive(Clone, Copy, Default)]
 struct Mark {
@@ -642,6 +649,99 @@ impl Raster {
                 self.depth[i] = z;
                 self.drawn[i / 64] |= 1 << (i % 64);
                 self.marks[i] = Mark { ch, color };
+            }
+        }
+    }
+    /// Write a cell already known to be inside `0..self.cols` by `0..self.rows`.
+    #[inline]
+    pub(crate) fn put_in_bounds(&mut self, i: usize, z: f32, ch: char, color: (u8, u8, u8)) {
+        if z < self.depth[i] && !self.occluded_index(i) {
+            self.depth[i] = z;
+            self.drawn[i >> 6] |= 1 << (i & 63);
+            self.marks[i] = Mark { ch, color };
+        }
+    }
+    #[inline]
+    pub(crate) fn has_mask(&self) -> bool {
+        self.mask.is_some()
+    }
+    #[inline]
+    pub(crate) fn put_unmasked(&mut self, i: usize, z: f32, ch: char, color: (u8, u8, u8)) {
+        if z < self.depth[i] {
+            self.depth[i] = z;
+            self.drawn[i >> 6] |= 1 << (i & 63);
+            self.marks[i] = Mark { ch, color };
+        }
+    }
+    #[inline]
+    pub(crate) fn all_occluded_by_depth_4(&self, i: usize, inv_zs: [f32; 4]) -> bool {
+        let d = &self.depth[i..i + 4];
+        (inv_zs[0] > 0. && inv_zs[0] * d[0] <= 0.999999)
+            && (inv_zs[1] > 0. && inv_zs[1] * d[1] <= 0.999999)
+            && (inv_zs[2] > 0. && inv_zs[2] * d[2] <= 0.999999)
+            && (inv_zs[3] > 0. && inv_zs[3] * d[3] <= 0.999999)
+    }
+    #[inline]
+    pub(crate) fn put_unmasked_4(
+        &mut self,
+        i: usize,
+        zs: [f32; 4],
+        ch: char,
+        color: (u8, u8, u8),
+    ) {
+        let mark = Mark { ch, color };
+        let d = &mut self.depth[i..i + 4];
+        let m = &mut self.marks[i..i + 4];
+        for k in 0..4 {
+            if zs[k] < d[k] {
+                d[k] = zs[k];
+                let idx = i + k;
+                self.drawn[idx >> 6] |= 1 << (idx & 63);
+                m[k] = mark;
+            }
+        }
+    }
+    /// Fill an in-bounds constant-depth screen rectangle `xs × ys`, clipping
+    /// against `VisibleMask` row spans when an occlusion mask is active.
+    pub(crate) fn fill_rect(
+        &mut self,
+        xs: std::ops::Range<usize>,
+        ys: std::ops::Range<usize>,
+        z: f32,
+        ch: char,
+        color: (u8, u8, u8),
+    ) {
+        if xs.start >= xs.end || ys.start >= ys.end {
+            return;
+        }
+        let mark = Mark { ch, color };
+        if let Some(mask) = self.mask.clone() {
+            for y in ys {
+                let row = y * self.cols;
+                for &(sx0, sx1) in mask.row_spans(y) {
+                    let a = sx0.max(xs.start);
+                    let b = sx1.min(xs.end);
+                    if a < b {
+                        for i in (row + a)..(row + b) {
+                            if z < self.depth[i] {
+                                self.depth[i] = z;
+                                self.drawn[i >> 6] |= 1 << (i & 63);
+                                self.marks[i] = mark;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for y in ys {
+                let row = y * self.cols;
+                for i in (row + xs.start)..(row + xs.end) {
+                    if z < self.depth[i] {
+                        self.depth[i] = z;
+                        self.drawn[i >> 6] |= 1 << (i & 63);
+                        self.marks[i] = mark;
+                    }
+                }
             }
         }
     }
@@ -961,10 +1061,144 @@ impl Raster {
         ring: bool,
         glyph: Option<char>,
     ) {
-        if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+        if self.cols == 0 || self.rows == 0 || ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
             return;
         }
         // Clip before walking: near geometry can project far beyond the viewport.
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let (lo, hi) = clip_span(a, (dx, dy), self.cols as f32 - 1., self.rows as f32 - 1.);
+        if lo > hi {
+            return;
+        }
+        let start = (a.0 + dx * lo, a.1 + dy * lo);
+        let end = (a.0 + dx * hi, a.1 + dy * hi);
+        let (cdx, cdy) = (end.0 - start.0, end.1 - start.1);
+        let steps = cei_nonneg(cdx.abs().max(cdy.abs())).max(1);
+        let ch = match glyph {
+            Some(ch) => ch,
+            None if ring => {
+                if dy.abs() < dx.abs() * 0.35 {
+                    '='
+                } else if dx.abs() < dy.abs() * 0.35 {
+                    '|'
+                } else if dx * dy > 0. {
+                    '\\'
+                } else {
+                    '/'
+                }
+            }
+            None => '.',
+        };
+        let mark = Mark { ch, color };
+        let x0 = nearest(start.0).min(self.cols - 1);
+        let y0 = nearest(start.1).min(self.rows - 1);
+        let x1 = nearest(start.0 + cdx).min(self.cols - 1);
+        let y1 = nearest(start.1 + cdy).min(self.rows - 1);
+        // Fast path 1: single-cell or 1-step segment (zero divisions, zero loop).
+        if (x0 == x1 && y0 == y1) || steps == 1 {
+            let idx0 = y0 * self.cols + x0;
+            if z < self.depth[idx0] && !self.occluded_index(idx0) {
+                self.depth[idx0] = z;
+                self.drawn[idx0 >> 6] |= 1 << (idx0 & 63);
+                self.marks[idx0] = mark;
+            }
+            if (x1, y1) != (x0, y0) {
+                let idx1 = y1 * self.cols + x1;
+                if z < self.depth[idx1] && !self.occluded_index(idx1) {
+                    self.depth[idx1] = z;
+                    self.drawn[idx1 >> 6] |= 1 << (idx1 & 63);
+                    self.marks[idx1] = mark;
+                }
+            }
+            return;
+        }
+        // Fast path 2: horizontal span on one row where step size is strictly < 1 cell.
+        if y0 == y1 && steps <= 4096 && (steps as f32 - cdx.abs()) > 0.01 {
+            let (xa, xb) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+            let row = y0 * self.cols;
+            if self.mask.is_none() {
+                for index in (row + xa)..=(row + xb) {
+                    if z < self.depth[index] {
+                        self.depth[index] = z;
+                        self.drawn[index >> 6] |= 1 << (index & 63);
+                        self.marks[index] = mark;
+                    }
+                }
+            } else {
+                for index in (row + xa)..=(row + xb) {
+                    if z < self.depth[index] && !self.occluded_index(index) {
+                        self.depth[index] = z;
+                        self.drawn[index >> 6] |= 1 << (index & 63);
+                        self.marks[index] = mark;
+                    }
+                }
+            }
+            return;
+        }
+        // Fast path 3: vertical span in one column where step size is strictly < 1 cell.
+        if x0 == x1 && steps <= 4096 && (steps as f32 - cdy.abs()) > 0.01 {
+            let (ya, yb) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+            let mut index = ya * self.cols + x0;
+            if self.mask.is_none() {
+                for _ in ya..=yb {
+                    if z < self.depth[index] {
+                        self.depth[index] = z;
+                        self.drawn[index >> 6] |= 1 << (index & 63);
+                        self.marks[index] = mark;
+                    }
+                    index += self.cols;
+                }
+            } else {
+                for _ in ya..=yb {
+                    if z < self.depth[index] && !self.occluded_index(index) {
+                        self.depth[index] = z;
+                        self.drawn[index >> 6] |= 1 << (index & 63);
+                        self.marks[index] = mark;
+                    }
+                    index += self.cols;
+                }
+            }
+            return;
+        }
+        if self.mask.is_none() {
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = nearest(start.0 + cdx * t).min(self.cols - 1);
+                let y = nearest(start.1 + cdy * t).min(self.rows - 1);
+                let index = y * self.cols + x;
+                if z < self.depth[index] {
+                    self.depth[index] = z;
+                    self.drawn[index >> 6] |= 1 << (index & 63);
+                    self.marks[index] = mark;
+                }
+            }
+        } else {
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let x = nearest(start.0 + cdx * t).min(self.cols - 1);
+                let y = nearest(start.1 + cdy * t).min(self.rows - 1);
+                let index = y * self.cols + x;
+                if z < self.depth[index] && !self.occluded_index(index) {
+                    self.depth[index] = z;
+                    self.drawn[index >> 6] |= 1 << (index & 63);
+                    self.marks[index] = mark;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn line_with_glyph_reference(
+        &mut self,
+        a: (f32, f32),
+        b: (f32, f32),
+        z: f32,
+        color: (u8, u8, u8),
+        ring: bool,
+        glyph: Option<char>,
+    ) {
+        if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
+            return;
+        }
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let (lo, hi) = clip_span(a, (dx, dy), self.cols as f32 - 1., self.rows as f32 - 1.);
         if lo > hi {
@@ -1344,5 +1578,74 @@ mod tests {
         let mut r = Raster::new(10, 10);
         r.line((-1e9, 5.), (1e9, 5.), 1., (1, 2, 3), true);
         assert!(r.drawn.iter().map(|w| w.count_ones()).sum::<u32>() <= 10);
+    }
+
+    #[test]
+    fn line_fast_paths_paint_the_exact_same_cells_and_depths() {
+        let (cols, rows) = (173, 59);
+        let mask = std::sync::Arc::new(crate::occlusion::VisibleMask::from_rects(
+            cols,
+            rows,
+            &[[0.15, 0.2, 0.3, 0.5]],
+            1,
+        ));
+        for masked in [false, true] {
+            let mut fast = Raster::new(cols, rows);
+            let mut slow = Raster::new(cols, rows);
+            if masked {
+                fast.set_mask(Some(mask.clone()));
+                slow.set_mask(Some(mask.clone()));
+            }
+            let mut s = 0x1234_5678u32;
+            let mut next = || {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                (s >> 8) as f32 / 16777216.
+            };
+            for k in 0..1500 {
+                let (a, b) = match k % 5 {
+                    // Single-cell / tiny window segments.
+                    0 => {
+                        let x = next() * 190. - 10.;
+                        let y = next() * 75. - 8.;
+                        ((x, y), (x + (next() - 0.5) * 0.8, y + (next() - 0.5) * 0.4))
+                    }
+                    // Horizontal spans (including exact-integer lengths and off-screen clips).
+                    1 => {
+                        let y = next() * 70. - 5.;
+                        let x0 = next() * 210. - 20.;
+                        let x1 = if k % 15 == 1 { x0 + 7. } else { next() * 210. - 20. };
+                        ((x0, y), (x1, y + (next() - 0.5) * 0.08))
+                    }
+                    // Vertical spans.
+                    2 => {
+                        let x = next() * 200. - 15.;
+                        let y0 = next() * 80. - 10.;
+                        let y1 = if k % 15 == 2 { y0 + 9. } else { next() * 80. - 10. };
+                        ((x, y0), (x + (next() - 0.5) * 0.08, y1))
+                    }
+                    // Zero-length points.
+                    3 => {
+                        let p = (next() * 173., next() * 59.);
+                        (p, p)
+                    }
+                    // General diagonal segments.
+                    _ => (
+                        (next() * 220. - 25., next() * 90. - 15.),
+                        (next() * 220. - 25., next() * 90. - 15.),
+                    ),
+                };
+                let z = 0.5 + next() * 40.;
+                let color = ((k * 37) as u8, (k * 91) as u8, (k * 17) as u8);
+                let ring = k % 2 == 0;
+                let glyph = [None, Some('▬'), Some('▌')][k % 3];
+                fast.line_with_glyph(a, b, z, color, ring, glyph);
+                slow.line_with_glyph_reference(a, b, z, color, ring, glyph);
+            }
+            assert_eq!(fast.depth, slow.depth, "masked={masked} depth");
+            let (mut a, mut b) = (vec![], vec![]);
+            fast.recycle(&mut a);
+            slow.recycle(&mut b);
+            assert_eq!(a, b, "masked={masked} cells");
+        }
     }
 }

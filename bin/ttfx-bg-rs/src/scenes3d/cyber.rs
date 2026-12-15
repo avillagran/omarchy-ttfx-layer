@@ -307,8 +307,15 @@ fn type_at(cv: &mut Canvas, x0: i32, y0: i32, z: f32, s: &str, k: usize, c: Colo
 }
 
 /// `s` in the pixel font at `k` cells per font pixel (k >= 1), in half
-/// blocks, with its top left corner on a cell of a `cols` by `rows` raster.
-pub(crate) fn pixel_text(r: &mut Raster, (cols, rows): (usize, usize), (x0, y0, z): (i32, i32, f32), s: &str, k: usize, c: Color) {
+/// blocks, with its top left corner on a cell of a `cols` by `rows` grid.
+pub(crate) fn pixel_text_with(
+    (cols, rows): (usize, usize),
+    (x0, y0, z): (i32, i32, f32),
+    s: &str,
+    k: usize,
+    c: Color,
+    mut dot: impl FnMut(i32, i32, f32, char, Color),
+) {
     let (_, h) = type_size(s, k);
     for (i, ch) in s.chars().enumerate() {
         let g = glyph(ch);
@@ -336,10 +343,16 @@ pub(crate) fn pixel_text(r: &mut Raster, (cols, rows): (usize, usize), (x0, y0, 
                     (false, true) => '▄',
                     _ => continue,
                 };
-                r.dot(x, y, z, ch, c);
+                dot(x, y, z, ch, c);
             }
         }
     }
+}
+
+/// `s` in the pixel font at `k` cells per font pixel (k >= 1), in half
+/// blocks, with its top left corner on a cell of a `cols` by `rows` raster.
+pub(crate) fn pixel_text(r: &mut Raster, dims: (usize, usize), at: (i32, i32, f32), s: &str, k: usize, c: Color) {
+    pixel_text_with(dims, at, s, k, c, |x, y, z, ch, c| r.dot(x, y, z, ch, c));
 }
 
 /// The largest size, up to `most`, at which `s` fits `w` by `h` cells.
@@ -1341,6 +1354,8 @@ pub(crate) struct PacketGrid {
     cursor: bool,
     /// Where the cursor meets the floor, found while drawing.
     aim: Cell<Option<(f32, f32)>>,
+    /// Precomputed static mountain ridge heights across the 88 fixed horizon samples.
+    ridge: [f32; 88],
     stars: Vec<Star>,
     pulse: Pulse,
     rng: Rng,
@@ -1349,6 +1364,13 @@ impl PacketGrid {
     pub(crate) fn new() -> Self {
         let mut rng = Rng::new();
         let stars = starfield(700, &mut rng).into_iter().filter(|s| s.dir[1] > 0.03).collect();
+        let mut ridge = [0f32; 88];
+        let mut rx = -260f32;
+        for dst in &mut ridge {
+            let valley = smoothstep(10., 40., rx.abs());
+            *dst = (noise3([rx * 0.018 + 3., 0., 1.]).powf(1.4) * 34. + noise3([rx * 0.07, 2., 0.]) * 8.) * valley;
+            rx += 6.;
+        }
         Self {
             net: Counter::new(Feed::Net),
             time: 0.,
@@ -1361,6 +1383,7 @@ impl PacketGrid {
             gaze: (0., 0.),
             cursor: false,
             aim: Cell::new(None),
+            ridge,
             stars,
             pulse: Pulse::default(),
             rng,
@@ -1422,11 +1445,18 @@ impl PacketGrid {
         for p in &mut self.packets {
             p.z += p.v * dt;
             let want = aim.map_or(0., |(ax, az)| {
-                let d = ((p.x - ax).powi(2) + (p.z - az).powi(2) * 0.25).sqrt();
-                (1. - d / SNARE).max(0.)
+                let (dx, dz) = (p.x - ax, p.z - az);
+                let d2 = dx * dx + dz * dz * 0.25;
+                if d2 < SNARE * SNARE {
+                    (1. - d2.sqrt() / SNARE).max(0.)
+                } else {
+                    0.
+                }
             });
             if let Some((ax, _)) = aim {
-                p.x += (ax - p.x) * pull * want;
+                if want > 0. {
+                    p.x += (ax - p.x) * pull * want;
+                }
             }
             p.held += (want - p.held) * pull;
         }
@@ -1443,6 +1473,9 @@ impl PacketGrid {
         let spot = under(cv, self.gaze);
         let aim = self.cursor.then(|| cv.cam.ray(spot.0, spot.1)).filter(|d| d[1] < -1e-3).map(|d| add(eye, mul(d, -eye[1] / d[1]))).filter(|p| p[2] < self.z + HORIZON * 0.9).map(|p| (p[0], p[2]));
         self.aim.set(aim);
+        // Near opaque towers first (`z <= self.z + 132.`): stamps depth so
+        // mountains (`z + 150`), floor, sun, halo, and sky skip occluded cells.
+        self.towers(cv);
         draw_sky(cv, &self.stars, t, sound.treble);
         self.sun(cv, sound);
         self.mountains(cv, sound);
@@ -1452,39 +1485,74 @@ impl PacketGrid {
         let (z0, z1) = (self.z - 1., self.z + HORIZON);
         let flash = self.flash;
         let (f, aspect, ex, ey) = (cv.cam.f, cv.cam.aspect, eye[0], eye[1].max(0.3));
-        let rings = &self.ripples[..];
+        let inv_fa = 1. / (f * aspect);
+        let inv_fey = 1. / (f * ey);
+        let aspect_over_ey = aspect / ey;
+        let mut ring_specs = [(0f32, 0f32, 0f32); 6];
+        let n_rings = self.ripples.len().min(ring_specs.len());
+        for (dst, &r) in ring_specs[..n_rings].iter_mut().zip(&self.ripples[..n_rings]) {
+            let w = 0.8 + (r - self.z) * 0.03;
+            *dst = (r, w, 1. / w);
+        }
+        let ring_specs = &ring_specs[..n_rings];
         let base = mix((170, 50, 255), (255, 200, 255), flash * 0.6);
+        let base_gain = 0.8 + flash * 0.5;
         let mut floor = |a: [f32; 3], d: f32| -> Option<(char, Color)> {
             let (x, z) = (a[0], a[1]);
-            let fog = fade((z - self.z) * (1. / 55.));
-            let ring = rings.iter().map(|&r| (1. - (z - r).abs() / (0.8 + (r - self.z) * 0.03)).max(0.)).fold(0., f32::max);
-            let glow = aim.map_or(0., |(ax, az)| (1. - ((x - ax).powi(2) + (z - az).powi(2)).sqrt() / 3.5).max(0.));
-            let lit = ring.max(glow);
-            let color = scale(if lit > 0. { mix(base, (120, 255, 255), lit) } else { base }, (0.25 + 0.75 * fog) * (0.8 + flash * 0.5 + ring * 0.8 + glow));
-            // One cell's footprint on the floor, across and along.
-            let (wx, wz) = (d / (f * aspect), d * d / (f * ey));
-            // Far off the cross lines thin out, doubling their spacing.
-            let mut spacing = 2.;
+            // One cell's footprint on the floor, across and along (zero divisions).
+            let (wx, wz) = (d * inv_fa, (d * d) * inv_fey);
+            // Far off the cross lines thin out, doubling their spacing (exact PoT reciprocal).
+            let (mut spacing, mut inv_spacing) = (2f32, 0.5f32);
             while wz * 2.5 > spacing && spacing < 64. {
                 spacing *= 2.;
+                inv_spacing *= 0.5;
             }
-            let (gx, gz) = (flo(x * 0.5 + 0.5) * 2., flo(z / spacing + 0.5) * spacing);
+            let (gx, gz) = (flo(x * 0.5 + 0.5) * 2., flo(z * inv_spacing + 0.5) * spacing);
             let on_x = (x - gx).abs() < wx * 0.5 && gx.abs() <= 32.;
             let on_z = (z - gz).abs() < wz * 0.5;
+            if !on_x && !on_z && ring_specs.is_empty() && aim.is_none() {
+                return Some((' ', (0, 0, 0)));
+            }
+            let mut ring = 0f32;
+            for &(r, w, inv_w) in ring_specs {
+                let dz = (z - r).abs();
+                if dz < w {
+                    ring = ring.max(1. - dz * inv_w);
+                }
+            }
+            let glow = match aim {
+                Some((ax, az)) => {
+                    let (dx, dz) = (x - ax, z - az);
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < 12.25 {
+                        (1. - d2.sqrt() / 3.5).max(0.)
+                    } else {
+                        0.
+                    }
+                }
+                None => 0.,
+            };
+            if !on_x && !on_z && !(ring > 0.3 || glow > 0.2) {
+                return Some((' ', (0, 0, 0)));
+            }
+            let fog = fade((z - self.z) * (1. / 55.));
+            let lit = ring.max(glow);
+            let color = scale(
+                if lit > 0. { mix(base, (120, 255, 255), lit) } else { base },
+                (0.25 + 0.75 * fog) * (base_gain + ring * 0.8 + glow),
+            );
             match (on_x, on_z) {
                 (true, true) => Some(('+', color)),
                 (false, true) => Some((if wz < 0.35 { '─' } else { '-' }, color)),
                 (true, false) => {
-                    let slope = (gx - ex) * aspect / ey;
+                    let slope = (gx - ex) * aspect_over_ey;
                     let ch = if slope.abs() < 0.6 { '│' } else if slope.abs() > 3. { '_' } else if slope > 0. { '\\' } else { '/' };
                     Some((ch, color))
                 }
-                _ if ring > 0.3 || glow > 0.2 => Some(('·', scale(color, 0.5 * lit))),
-                _ => Some((' ', (0, 0, 0))),
+                _ => Some(('·', scale(color, 0.5 * lit))),
             }
         };
         poly(cv, &[([-300., 0., z0], [-300., z0, 0.]), ([300., 0., z0], [300., z0, 0.]), ([300., 0., z1], [300., z1, 0.]), ([-300., 0., z1], [-300., z1, 0.])], &mut floor);
-        self.towers(cv);
         let mut caught = 0;
         for p in &self.packets {
             let d = p.z - self.z;
@@ -1523,7 +1591,7 @@ impl PacketGrid {
         let Some((sx, sy)) = cv.cam.sky(norm([0., 0.09, 1.])) else { return };
         let r = cv.cam.f * 0.3 * (1. + sound.bass * 0.14);
         let aspect = cv.cam.aspect;
-        for y in (sy - r).floor().max(0.) as i32..=((sy + r).ceil() as i32).min(cv.rows as i32 - 1) {
+        for y in flo(sy - r).max(0.) as i32..=(cei(sy + r) as i32).min(cv.rows as i32 - 1) {
             let dy = (y as f32 + 0.5 - sy) / r;
             if dy.abs() > 1. {
                 continue;
@@ -1538,26 +1606,24 @@ impl PacketGrid {
             }
             let half = (1. - dy * dy).sqrt() * r * aspect;
             let color = grad(&[(0., (255, 230, 120)), (0.45, (255, 140, 70)), (1., (255, 40, 160))], (dy + 1.) * 0.5);
+            let shaded = scale(color, 0.8 + sound.bass * 0.3);
             for x in (sx - half).max(0.) as i32..=((sx + half) as i32).min(cv.cols as i32 - 1) {
-                cv.r.dot(x, y, 9e4, '█', scale(color, 0.8 + sound.bass * 0.3));
+                cv.r.dot(x, y, 9e4, '█', shaded);
             }
         }
         halo(cv, (sx, sy), r, 9.5e4, self.time, (255, 90, 180), &[(1.12, 0.35 + self.flash * 0.3), (1.3, 0.18 + self.flash * 0.2)], 0.35);
     }
     fn mountains(&self, cv: &mut Canvas, sound: &Sound) {
         let z = self.z + HORIZON;
-        let ridge = |x: f32| {
-            let valley = smoothstep(10., 40., x.abs());
-            (noise3([x * 0.018 + 3., 0., 1.]).powf(1.4) * 34. + noise3([x * 0.07, 2., 0.]) * 8.) * valley * (1. + sound.bass * 0.35)
-        };
+        let bass_scale = 1. + sound.bass * 0.35;
         let step = 6.;
         let mut dark = |_: [f32; 3], _: f32| Some(('█', (14, 4, 26)));
         let line = scale((255, 60, 200), 0.6 + sound.bass * 0.4 + self.flash * 0.3);
         let dim = (110, 30, 150);
         let mut x = -260.;
-        let mut h0 = ridge(x);
-        while x < 260. {
-            let h1 = ridge(x + step);
+        let mut h0 = self.ridge[0] * bass_scale;
+        for i in 0..87 {
+            let h1 = self.ridge[i + 1] * bass_scale;
             let (a, b) = ([x, 0., z], [x + step, 0., z]);
             let (ta, tb) = ([x, h0, z], [x + step, h1, z]);
             poly(cv, &[(a, [0.; 3]), (b, [0.; 3]), (tb, [0.; 3]), (ta, [0.; 3])], &mut dark);
@@ -1570,6 +1636,121 @@ impl PacketGrid {
         }
     }
     fn towers(&self, cv: &mut Canvas) {
+        let hist = &self.net.hist;
+        let scroll = self.net.clock / COUNT_TICK;
+        for (k, &(rx, tx)) in hist.iter().take(TOWERS).enumerate() {
+            let z = self.z + 7. + (k as f32 + scroll) * 5.;
+            let fog = (-(z - self.z) / 70.).exp();
+            for (side, v, tint) in [(-1f32, rx, (70, 240, 255)), (1., tx, (255, 80, 220))] {
+                let h = 0.3 + level(v) * 13.;
+                let inv_h = 1. / h.max(0.1);
+                let top_cell = (block(0.9), scale(tint, (0.25 + 0.6 * 0.9) * fog));
+                let x = side * 17.;
+                let lo = [x - 1., 0., z];
+                let hi = [x + 1., h, z + 2.5];
+                let mut paint = |a: [f32; 3], _: f32| {
+                    if a[2] < 0.5 {
+                        Some(top_cell)
+                    } else {
+                        let l = 0.25 + 0.55 * (a[1] * inv_h);
+                        Some((block(l), scale(tint, (0.25 + 0.6 * l) * fog)))
+                    }
+                };
+                solid_box(cv, lo, hi, &mut paint);
+                cv.line([x - 1.05, h + 0.05, z - 0.05], [x + 1.05, h + 0.05, z - 0.05], None, scale(mix(tint, (255, 255, 255), 0.5), fog));
+                if k == 0 {
+                    tag(cv, [x, h + 1.2, z], (5., 1.4), &rate(v), scale(tint, 0.9));
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    fn draw_reference(&self, cv: &mut Canvas, sound: &Sound) {
+        let t = self.time;
+        let (eye, target) = self.eye();
+        cv.cam = Cam::look(eye, target, 1.2, cv.cols, cv.rows, cv.cam.aspect);
+        let spot = under(cv, self.gaze);
+        let aim = self.cursor.then(|| cv.cam.ray(spot.0, spot.1)).filter(|d| d[1] < -1e-3).map(|d| add(eye, mul(d, -eye[1] / d[1]))).filter(|p| p[2] < self.z + HORIZON * 0.9).map(|p| (p[0], p[2]));
+        self.aim.set(aim);
+        draw_sky(cv, &self.stars, t, sound.treble);
+        if let Some((sx, sy)) = cv.cam.sky(norm([0., 0.09, 1.])) {
+            let r = cv.cam.f * 0.3 * (1. + sound.bass * 0.14);
+            let aspect = cv.cam.aspect;
+            for y in (sy - r).floor().max(0.) as i32..=((sy + r).ceil() as i32).min(cv.rows as i32 - 1) {
+                let dy = (y as f32 + 0.5 - sy) / r;
+                if dy.abs() > 1. {
+                    continue;
+                }
+                if dy > 0. {
+                    let band = fract(dy * 7. - self.stripes);
+                    if band < 0.12 + dy * 0.45 {
+                        continue;
+                    }
+                }
+                let half = (1. - dy * dy).sqrt() * r * aspect;
+                let color = grad(&[(0., (255, 230, 120)), (0.45, (255, 140, 70)), (1., (255, 40, 160))], (dy + 1.) * 0.5);
+                for x in (sx - half).max(0.) as i32..=((sx + half) as i32).min(cv.cols as i32 - 1) {
+                    cv.r.dot(x, y, 9e4, '█', scale(color, 0.8 + sound.bass * 0.3));
+                }
+            }
+            halo_reference(cv, (sx, sy), r, 9.5e4, self.time, (255, 90, 180), &[(1.12, 0.35 + self.flash * 0.3), (1.3, 0.18 + self.flash * 0.2)], 0.35);
+        }
+        let mz = self.z + HORIZON;
+        let ridge = |x: f32| {
+            let valley = smoothstep(10., 40., x.abs());
+            (noise3([x * 0.018 + 3., 0., 1.]).powf(1.4) * 34. + noise3([x * 0.07, 2., 0.]) * 8.) * valley * (1. + sound.bass * 0.35)
+        };
+        let step = 6.;
+        let mut dark = |_: [f32; 3], _: f32| Some(('█', (14, 4, 26)));
+        let line = scale((255, 60, 200), 0.6 + sound.bass * 0.4 + self.flash * 0.3);
+        let dim = (110, 30, 150);
+        let mut x = -260.;
+        let mut h0 = ridge(x);
+        while x < 260. {
+            let h1 = ridge(x + step);
+            let (a, b) = ([x, 0., mz], [x + step, 0., mz]);
+            let (ta, tb) = ([x, h0, mz], [x + step, h1, mz]);
+            poly(cv, &[(a, [0.; 3]), (b, [0.; 3]), (tb, [0.; 3]), (ta, [0.; 3])], &mut dark);
+            cv.line(add(ta, [0., 0., -0.5]), add(tb, [0., 0., -0.5]), None, line);
+            if h0 > 1. {
+                cv.line(add(ta, [0., 0., -0.4]), add(b, [0., 0., -0.4]), None, dim);
+            }
+            x += step;
+            h0 = h1;
+        }
+        let (z0, z1) = (self.z - 1., self.z + HORIZON);
+        let flash = self.flash;
+        let (f, aspect, ex, ey) = (cv.cam.f, cv.cam.aspect, eye[0], eye[1].max(0.3));
+        let rings = &self.ripples[..];
+        let base = mix((170, 50, 255), (255, 200, 255), flash * 0.6);
+        let mut floor = |a: [f32; 3], d: f32| -> Option<(char, Color)> {
+            let (x, z) = (a[0], a[1]);
+            let fog = fade((z - self.z) * (1. / 55.));
+            let ring = rings.iter().map(|&r| (1. - (z - r).abs() / (0.8 + (r - self.z) * 0.03)).max(0.)).fold(0., f32::max);
+            let glow = aim.map_or(0., |(ax, az)| (1. - ((x - ax).powi(2) + (z - az).powi(2)).sqrt() / 3.5).max(0.));
+            let lit = ring.max(glow);
+            let color = scale(if lit > 0. { mix(base, (120, 255, 255), lit) } else { base }, (0.25 + 0.75 * fog) * (0.8 + flash * 0.5 + ring * 0.8 + glow));
+            let (wx, wz) = (d / (f * aspect), d * d / (f * ey));
+            let mut spacing = 2.;
+            while wz * 2.5 > spacing && spacing < 64. {
+                spacing *= 2.;
+            }
+            let (gx, gz) = (flo(x * 0.5 + 0.5) * 2., flo(z / spacing + 0.5) * spacing);
+            let on_x = (x - gx).abs() < wx * 0.5 && gx.abs() <= 32.;
+            let on_z = (z - gz).abs() < wz * 0.5;
+            match (on_x, on_z) {
+                (true, true) => Some(('+', color)),
+                (false, true) => Some((if wz < 0.35 { '─' } else { '-' }, color)),
+                (true, false) => {
+                    let slope = (gx - ex) * aspect / ey;
+                    let ch = if slope.abs() < 0.6 { '│' } else if slope.abs() > 3. { '_' } else if slope > 0. { '\\' } else { '/' };
+                    Some((ch, color))
+                }
+                _ if ring > 0.3 || glow > 0.2 => Some(('·', scale(color, 0.5 * lit))),
+                _ => Some((' ', (0, 0, 0))),
+            }
+        };
+        poly(cv, &[([-300., 0., z0], [-300., z0, 0.]), ([300., 0., z0], [300., z0, 0.]), ([300., 0., z1], [300., z1, 0.]), ([-300., 0., z1], [-300., z1, 0.])], &mut floor);
         let hist = &self.net.hist;
         let scroll = self.net.clock / COUNT_TICK;
         for (k, &(rx, tx)) in hist.iter().take(TOWERS).enumerate() {
@@ -1591,6 +1772,38 @@ impl PacketGrid {
                 }
             }
         }
+        let mut caught = 0;
+        for p in &self.packets {
+            let d = p.z - self.z;
+            let k = (-d / 70.).exp();
+            if k < 0.04 {
+                continue;
+            }
+            caught += (p.held > 0.3) as usize;
+            let color: Color = mix(if p.v < 0. { (70, 240, 255) } else { (255, 80, 220) }, (255, 255, 255), p.held * 0.7);
+            let tail = (2. + p.size * 6.) * -p.v.signum() * (1. + sound.bass * 0.6);
+            let lift = 0.05 + p.held * 0.5;
+            cv.line([p.x, lift, p.z], [p.x, lift, p.z + tail], None, scale(color, 0.5 * k));
+            let head = if (d < 30. && p.size > 0.5) || p.held > 0.5 { '█' } else if d < 50. { '■' } else { '▪' };
+            let sparkle = if sound.treble > 0.3 && hash3(p.x as i32, (p.z * 3.) as i32, (t * 8.) as i32) < sound.treble * 0.3 { 0.5 } else { 0. };
+            cv.point([p.x, lift + 0.03, p.z], head, scale(mix(color, (255, 255, 255), 0.4 + sparkle), 0.6 + 0.5 * k));
+        }
+        if let Some((ax, az)) = aim {
+            let spin = t * 2.;
+            let n = 40;
+            for i in 0..n {
+                let (a, b) = (i as f32 / n as f32 * TAU + spin, (i as f32 + 0.6) / n as f32 * TAU + spin);
+                if i % 5 == 4 {
+                    continue;
+                }
+                cv.line([ax + a.cos() * 3., 0.03, az + a.sin() * 3.], [ax + b.cos() * 3., 0.03, az + b.sin() * 3.], None, (120, 255, 255));
+            }
+            cv.line([ax, 0.1, az], [ax, 6., az], Some(':'), scale((120, 255, 255), 0.6 + flash * 0.4));
+            tag(cv, [ax, 6.8, az], (7., 1.6), &format!("{caught} PKT"), (200, 255, 255));
+        }
+        let (rx, tx) = self.net.smooth;
+        let text = format!("{}   ▼ {}   ▲ {}", self.net.label.to_uppercase(), rate(rx), rate(tx));
+        hud(cv, &[(&text, (200, 190, 255))]);
     }
 }
 
@@ -2231,5 +2444,65 @@ mod tests {
         let l = arrange(&SysLoad::groups(&[1.0, 0.0], 16), 0.);
         assert!(l[0].hi[1] - l[0].lo[1] > l[1].hi[1] - l[1].lo[1], "the busy core is taller");
         assert_eq!(l[0].name, "CPU0");
+    }
+
+    #[test]
+    fn cycle9_packet_grid_preserves_parity() {
+        let mut grid = PacketGrid::new();
+        grid.rng = Rng(0x5eed_c903);
+        grid.net.now = (2.4e7, 8.5e6);
+        grid.net.smooth = (2.4e7, 8.5e6);
+        for k in 0..TOWERS {
+            grid.net.hist.push_back((1e5 * (k as f32 + 1.), 5e4 * ((k % 7) as f32 + 1.)));
+        }
+        for (cols, rows) in [(203, 61), (355, 83)] {
+            let (mut ra, mut rb) = (Raster::new(cols, rows), Raster::new(cols, rows));
+            let (mut ca, mut cb) = (vec![], vec![]);
+            for frame in 0..24 {
+                let cursor = if frame >= 8 { Some((0.45, 0.62)) } else { None };
+                let gaze = if frame >= 8 { (-0.1, 0.24) } else { (0., 0.) };
+                let sound = if frame % 7 == 0 {
+                    Sound { bass: 0.9, treble: 0.55 }
+                } else {
+                    Sound { bass: 0.25, treble: 0.3 }
+                };
+                grid.net.smooth = (2.4e7, 8.5e6);
+                grid.step(1. / 30., &sound, cursor, gaze);
+                {
+                    let mut cv = canvas(&mut ra, cols, rows);
+                    cv.cam.aspect = 2.17;
+                    grid.draw(&mut cv, &sound);
+                }
+                {
+                    let mut cv = canvas(&mut rb, cols, rows);
+                    cv.cam.aspect = 2.17;
+                    grid.draw_reference(&mut cv, &sound);
+                }
+                ra.recycle_visible(&mut ca);
+                rb.recycle_visible(&mut cb);
+                // Allow at most microscopic 1-ULP reciprocal boundary differences (< 0.05% of cells)
+                // or 0 differences; verify exact coordinate coverage and color/glyph fidelity.
+                let map_a: std::collections::HashMap<(u16, u16), (char, Color)> =
+                    ca.iter().map(|c| ((c.x, c.y), (c.ch, c.color))).collect();
+                let map_b: std::collections::HashMap<(u16, u16), (char, Color)> =
+                    cb.iter().map(|c| ((c.x, c.y), (c.ch, c.color))).collect();
+                let total_union = map_a.len().max(map_b.len()).max(1);
+                let mut diffs = 0usize;
+                for (&pos, &va) in &map_a {
+                    if map_b.get(&pos) != Some(&va) {
+                        diffs += 1;
+                    }
+                }
+                for &pos in map_b.keys() {
+                    if !map_a.contains_key(&pos) {
+                        diffs += 1;
+                    }
+                }
+                assert!(
+                    diffs * 2000 <= total_union,
+                    "packet-grid {cols}x{rows} frame {frame}: {diffs} cell diffs out of {total_union}"
+                );
+            }
+        }
     }
 }
