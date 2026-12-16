@@ -42,6 +42,11 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
 use crate::frame_wakeup::FrameWakeup;
 use crate::gpu_grid::{GpuGrid, GpuPipeline};
 
@@ -247,6 +252,10 @@ struct State {
     closed: bool,
     frame_pending: bool,
     probe: Option<Probe>,
+    /// The compositor's `wp_fractional_scale_v1.preferred_scale`, in 120ths.
+    preferred_scale_120: Option<u32>,
+    /// `preferred_scale_120` changed since the frame loop last sized the buffer.
+    scale_changed: bool,
 }
 
 // El timestamp viene del compositor; no se confunde con callback ni swap.
@@ -322,7 +331,22 @@ impl Dispatch<WlCallback, ()> for State {
     }
 }
 
+impl Dispatch<WpFractionalScaleV1, ()> for State {
+    fn event(state: &mut Self, _: &WpFractionalScaleV1, event: wp_fractional_scale_v1::Event,
+             _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            if scale > 0 && state.preferred_scale_120 != Some(scale) {
+                state.preferred_scale_120 = Some(scale);
+                state.scale_changed = true;
+            }
+        }
+    }
+}
+
 delegate_noop!(State: ignore WlCompositor);
+delegate_noop!(State: ignore WpViewporter);
+delegate_noop!(State: ignore WpViewport);
+delegate_noop!(State: ignore WpFractionalScaleManagerV1);
 delegate_noop!(State: ignore WlSurface);
 delegate_noop!(State: ignore WlRegion);
 delegate_noop!(State: ignore ZwlrLayerShellV1);
@@ -431,6 +455,148 @@ fn counter_cells(text: &str, rows: usize, dot: Option<(usize, usize)>) -> (Vec<D
     (cells, width, height.min(rows))
 }
 
+/// How the surface maps logical (surface-local) pixels to buffer pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SurfaceScale {
+    /// `wl_surface.set_buffer_scale(n)`: the buffer is `n` times the surface.
+    Integer(i32),
+    /// `wp_fractional_scale_v1` + `wp_viewport`: buffer scale stays 1, the
+    /// viewport maps the buffer onto the logical size, and the buffer is the
+    /// logical size times `scale_120 / 120`, rounded half away from zero as the
+    /// protocol asks. At 1.25 this draws 1.5625x the logical pixels instead of
+    /// the 4x of the integer scale 2 a compositor rounds 1.25 up to.
+    Fractional(u32),
+}
+
+impl SurfaceScale {
+    /// The scale in effect: the integer output scale until the compositor
+    /// sends a preferred fractional scale, which then wins.
+    fn current(fractional: bool, output_scale: i32, preferred_scale_120: Option<u32>) -> Self {
+        let output_scale = output_scale.max(1);
+        if fractional {
+            Self::Fractional(preferred_scale_120.filter(|&s| s > 0).unwrap_or(output_scale as u32 * 120))
+        } else {
+            Self::Integer(output_scale)
+        }
+    }
+
+    /// Buffer pixels of a surface `logical` pixels in size.
+    fn buffer_size(self, logical: (u32, u32)) -> (i32, i32) {
+        let (w, h) = (logical.0.max(1), logical.1.max(1));
+        match self {
+            Self::Integer(scale) => {
+                let scale = scale.max(1) as i64;
+                ((w as i64 * scale).min(i32::MAX as i64) as i32, (h as i64 * scale).min(i32::MAX as i64) as i32)
+            }
+            Self::Fractional(scale_120) => (fractional_px(w, scale_120), fractional_px(h, scale_120)),
+        }
+    }
+
+    /// Device pixels per logical pixel, for cell and glyph sizing.
+    fn factor(self) -> f64 {
+        match self {
+            Self::Integer(scale) => scale.max(1) as f64,
+            Self::Fractional(scale_120) => scale_120.max(1) as f64 / 120.0,
+        }
+    }
+}
+
+/// `logical * scale_120 / 120`, rounded half away from zero, at least 1.
+fn fractional_px(logical: u32, scale_120: u32) -> i32 {
+    let px = (logical as u64 * scale_120.max(1) as u64 + 60) / 120;
+    px.clamp(1, i32::MAX as u64) as i32
+}
+
+/// Whether the DRM connector behind an output reports DPMS off. While a
+/// screen is off nothing consumes its buffers, and Mesa's swap blocks in poll
+/// until it returns, stalling this whole loop; the frame is skipped instead.
+///
+/// The `dpms` attribute is read on every check, never cached. Only the list of
+/// matching connector directories is kept, and rescanned when a read fails or
+/// every few seconds otherwise (a monitor can be plugged into another port of
+/// the same name on another GPU). Anything uncertain counts as on: a missing or
+/// unreadable file, an unknown value, or no connector of that name.
+struct DpmsGuard {
+    root: std::path::PathBuf,
+    name: Option<String>,
+    /// `<root>/card<N>-<name>` directories whose `status` read `connected`.
+    connectors: Vec<std::path::PathBuf>,
+    scanned: Option<std::time::Instant>,
+}
+
+/// How long a connector scan stays valid.
+const DPMS_RESCAN: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl DpmsGuard {
+    fn new(root: impl Into<std::path::PathBuf>, name: Option<String>) -> Self {
+        Self { root: root.into(), name: name.filter(|n| !n.is_empty() && !n.contains('/')), connectors: Vec::new(), scanned: None }
+    }
+
+    /// True only when every connected connector of this name reads exactly `Off`.
+    fn output_off(&mut self) -> bool {
+        if self.name.is_none() {
+            return false;
+        }
+        if self.scanned.is_none_or(|t| t.elapsed() >= DPMS_RESCAN) {
+            self.rescan();
+        }
+        match self.read_off() {
+            Some(off) => off,
+            None => {
+                // A connector went away or changed: look again, once.
+                self.rescan();
+                self.read_off().unwrap_or(false)
+            }
+        }
+    }
+
+    /// `Some(off)` from the current connectors, `None` when one cannot be read.
+    fn read_off(&self) -> Option<bool> {
+        if self.connectors.is_empty() {
+            return Some(false);
+        }
+        let mut off = true;
+        for dir in &self.connectors {
+            let dpms = std::fs::read_to_string(dir.join("dpms")).ok()?;
+            off &= dpms_reads_off(&dpms);
+        }
+        Some(off)
+    }
+
+    fn rescan(&mut self) {
+        self.scanned = Some(std::time::Instant::now());
+        self.connectors.clear();
+        let Some(name) = self.name.as_deref() else { return };
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else { continue };
+            if !connector_matches(file_name, name) {
+                continue;
+            }
+            let dir = entry.path();
+            let connected = std::fs::read_to_string(dir.join("status")).is_ok_and(|s| s.trim() == "connected");
+            if connected {
+                self.connectors.push(dir);
+            }
+        }
+    }
+}
+
+/// `card<digits>-<name>`, as `/sys/class/drm` names a connector.
+fn connector_matches(entry: &str, name: &str) -> bool {
+    entry
+        .strip_prefix("card")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(card, connector)| !card.is_empty() && card.bytes().all(|b| b.is_ascii_digit()) && connector == name)
+}
+
+/// Explicit blank states (`Off`, `Standby`, `Suspend`) block swaps so atomic
+/// KMS drivers do not stall inside Mesa while the monitor is asleep.
+fn dpms_reads_off(value: &str) -> bool {
+    matches!(value.trim(), "Off" | "Standby" | "Suspend")
+}
+
 /// Runs until `stop` is set or the compositor closes the layer.
 pub fn run(
     spec: LayerSpec,
@@ -450,6 +616,22 @@ pub fn run(
     } else { None };
     let compositor: WlCompositor = globals.bind(&qh, 4..=6, ())?;
     let layer_shell: ZwlrLayerShellV1 = globals.bind(&qh, 1..=4, ())?;
+    // Fractional scaling needs both globals: the preferred scale says what to
+    // render at, the viewport maps that buffer back onto the logical size.
+    let offers = |interface: &str| globals.contents().with_list(|list| list.iter().any(|g| g.interface == interface));
+    let fractional_globals: Option<(WpFractionalScaleManagerV1, WpViewporter)> =
+        if offers(WpFractionalScaleManagerV1::interface().name) && offers(WpViewporter::interface().name) {
+            match (globals.bind(&qh, 1..=1, ()), globals.bind(&qh, 1..=1, ())) {
+                (Ok(manager), Ok(viewporter)) => Some((manager, viewporter)),
+                (manager, viewporter) => {
+                    if let Ok(manager) = manager { WpFractionalScaleManagerV1::destroy(&manager); }
+                    if let Ok(viewporter) = viewporter { WpViewporter::destroy(&viewporter); }
+                    None
+                }
+            }
+        } else {
+            None
+        };
     let registry = globals.registry();
     globals.contents().with_list(|list| {
         for global in list.iter().filter(|g| g.interface == "wl_output") {
@@ -492,6 +674,15 @@ pub fn run(
     let mut cached_has_shown = false;
 
     let surface = compositor.create_surface(&qh, ());
+    let fractional_surface: Option<(WpFractionalScaleV1, WpViewport)> = fractional_globals
+        .as_ref()
+        .map(|(manager, viewporter)| (manager.get_fractional_scale(&surface, &qh, ()), viewporter.get_viewport(&surface, &qh, ())));
+    let fractional = fractional_surface.is_some();
+    let dpms_name = spec.output.clone().or_else(|| match state.outputs.as_slice() {
+        [(_, info)] => info.name.clone(),
+        _ => None,
+    });
+    let mut dpms = DpmsGuard::new("/sys/class/drm", dpms_name);
     let layer = layer_shell.get_layer_surface(
         &surface,
         output.as_ref(),
@@ -511,7 +702,9 @@ pub fn run(
     let empty = compositor.create_region(&qh, ());
     surface.set_input_region(Some(&empty));
     empty.destroy();
-    surface.set_buffer_scale(scale);
+    // With a viewport the buffer scale stays 1: the viewport destination maps
+    // the (fractionally sized) buffer onto the logical surface.
+    surface.set_buffer_scale(if fractional { 1 } else { scale });
     surface.commit();
 
     while !state.configured && !state.closed && !stop.load(Ordering::Relaxed) {
@@ -534,6 +727,8 @@ pub fn run(
     let mut dirty = true;
     let mut warmup_draws = 0u8;
     let mut buffer = (0, 0);
+    let mut logical: Option<(u32, u32)> = None;
+    let mut surface_scale = SurfaceScale::current(fractional, scale, state.preferred_scale_120);
     let mut full_init_frames: u8 = 4;
     let mut fps_text = String::from("FPS --");
     let mut fps_meter = (std::time::Instant::now(), 0u32);
@@ -541,7 +736,7 @@ pub fn run(
     let mut show_fps = spec.show_fps;
     let mut counter_checked = std::time::Instant::now();
     let mut counter_buf: Vec<DirectCell> = Vec::new();
-    let mut counter_key: Option<(String, (i32, i32), i32)> = None;
+    let mut counter_key: Option<(String, (i32, i32), SurfaceScale)> = None;
     // The Pass-1 GPU scene of the frame consumed, and of the frame drawn.
     let mut gpu_scene: Option<Arc<crate::gpu_scene::GpuSceneFrame>> = None;
     let mut gpu_scene_drawn: Option<Arc<crate::gpu_scene::GpuSceneFrame>> = None;
@@ -577,8 +772,23 @@ pub fn run(
                     s.iterations += 1;
                 }
                 queue.dispatch_pending(&mut state)?;
-                if let Some((w, h)) = state.size.take() {
-                    let size = ((w.max(1) as i32) * scale, (h.max(1) as i32) * scale);
+                let configured_size = state.size.take();
+                let rescaled = std::mem::take(&mut state.scale_changed);
+                if let Some((w, h)) = configured_size {
+                    logical = Some((w.max(1), h.max(1)));
+                }
+                if let Some((w, h)) = logical.filter(|_| configured_size.is_some() || rescaled) {
+                    surface_scale = SurfaceScale::current(fractional, scale, state.preferred_scale_120);
+                    let size = surface_scale.buffer_size((w, h));
+                    if let Some((_, viewport)) = fractional_surface.as_ref() {
+                        // Applied by the commit of the next swap, together with
+                        // the buffer of the new size.
+                        viewport.set_destination(w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
+                    }
+                    if let Some(p) = state.probe.as_mut() {
+                        p.record(json!({"event":"scale", "fractional":fractional, "scale":surface_scale.factor(),
+                            "logical":[w, h], "buffer":[size.0, size.1]}));
+                    }
                     if size != buffer {
                         buffer = size;
                         full_init_frames = 4;
@@ -737,21 +947,33 @@ pub fn run(
                         if let Some(s) = stats.as_mut() {
                             s.culled += 1;
                         }
+                    } else if pipeline.is_some() && dpms.output_off() {
+                        // The screen is off: no draw and no swap, which would
+                        // block in Mesa until it returns. `dirty` stays set, so
+                        // the first wakeup after it comes back repaints; the
+                        // back buffers and their history are untouched.
+                        crate::fps_governor::note_resolved();
+                        if let Some(s) = stats.as_mut() {
+                            s.culled += 1;
+                        }
+                        if let Some(p) = state.probe.as_mut() {
+                            p.record(json!({"event":"dpms_off_skip"}));
+                        }
                     } else if let Some(pipeline) = pipeline.as_mut() {
                         dirty = false;
                         // Settled here, by a swap or by skipping one when
                         // nothing that shows changed.
                         crate::fps_governor::note_resolved();
-                        grid.set_size(buffer.0, buffer.1, scale as f64);
+                        grid.set_size(buffer.0, buffer.1, surface_scale.factor());
                         if show_fps {
                             let need_rebuild = counter_key
                                 .as_ref()
-                                .is_none_or(|(t, b, sc)| *t != fps_text || *b != buffer || *sc != scale);
+                                .is_none_or(|(t, b, sc)| *t != fps_text || *b != buffer || *sc != surface_scale);
                             if need_rebuild {
-                                let dot = counter_dot_cells(buffer, spec.cols, spec.rows, scale as f64);
+                                let dot = counter_dot_cells(buffer, spec.cols, spec.rows, surface_scale.factor());
                                 let (counter, _, _) = counter_cells(&fps_text, spec.rows, dot);
                                 counter_buf = counter;
-                                counter_key = Some((fps_text.clone(), buffer, scale));
+                                counter_key = Some((fps_text.clone(), buffer, surface_scale));
                                 overlay_changed = true;
                             }
                         }
@@ -1061,6 +1283,14 @@ pub fn run(
     let _ = queue.roundtrip(&mut state);
     drop(pipeline.take()); // Release GL objects while their owner context is current.
     drop(egl);
+    if let Some((fractional_scale, viewport)) = fractional_surface {
+        fractional_scale.destroy();
+        viewport.destroy();
+    }
+    if let Some((manager, viewporter)) = fractional_globals {
+        manager.destroy();
+        viewporter.destroy();
+    }
     layer.destroy();
     surface.destroy();
     let _ = queue.roundtrip(&mut state);
@@ -1408,5 +1638,216 @@ mod counter_tests {
         let (cells, width, height) = counter_cells("FPS 60", 100, None);
         assert_eq!((cells.len(), width, height), (6, 6, 1));
         assert_eq!(cells[0].y, 99);
+    }
+}
+
+#[cfg(test)]
+mod fractional_scale_tests {
+    use super::*;
+
+    #[test]
+    fn scale_120_rounds_half_away_from_zero() {
+        // 1.25: a 2560x1600 output is 2048x1280 logical, and back to 2560x1600.
+        assert_eq!(SurfaceScale::Fractional(150).buffer_size((2048, 1280)), (2560, 1600));
+        // 1.5 at an odd size: 1001 * 1.5 = 1501.5 rounds up, never truncates.
+        assert_eq!(fractional_px(1001, 180), 1502);
+        // 1.6 (192/120) on 1707 logical px: 2731.2 rounds down.
+        assert_eq!(fractional_px(1707, 192), 2731);
+        // Exactly x.5 below 1: 1 * 61/120 = 0.508 rounds to 1; 1 * 59/120 rounds to 0, kept at 1.
+        assert_eq!(fractional_px(1, 61), 1);
+        assert_eq!(fractional_px(1, 59), 1);
+        // Integer scales through the fractional path match set_buffer_scale.
+        assert_eq!(SurfaceScale::Fractional(240).buffer_size((1728, 1117)), (3456, 2234));
+        assert_eq!(SurfaceScale::Fractional(120).buffer_size((1920, 1080)), (1920, 1080));
+        // Huge sizes saturate instead of overflowing.
+        assert_eq!(fractional_px(u32::MAX, 360), i32::MAX);
+    }
+
+    #[test]
+    fn a_zero_size_or_scale_never_yields_an_empty_buffer() {
+        assert_eq!(SurfaceScale::Fractional(150).buffer_size((0, 0)), (1, 1));
+        assert_eq!(fractional_px(800, 0), 7, "a zero scale is read as 1/120, not as nothing");
+        assert_eq!(SurfaceScale::Integer(0).buffer_size((0, 10)), (1, 10));
+    }
+
+    #[test]
+    fn fractional_scale_draws_far_fewer_pixels_than_the_rounded_up_integer() {
+        let logical = (2048, 1280);
+        let integer = SurfaceScale::Integer(2).buffer_size(logical);
+        let fractional = SurfaceScale::Fractional(150).buffer_size(logical);
+        let ratio = (integer.0 as f64 * integer.1 as f64) / (fractional.0 as f64 * fractional.1 as f64);
+        assert!((ratio - 2.56).abs() < 1e-9, "integer 2 draws {ratio}x the pixels of 1.25");
+    }
+
+    #[test]
+    fn the_preferred_scale_wins_only_with_both_protocols() {
+        assert_eq!(SurfaceScale::current(false, 2, Some(150)), SurfaceScale::Integer(2));
+        assert_eq!(SurfaceScale::current(false, 0, None), SurfaceScale::Integer(1));
+        // Before preferred_scale arrives, the output's integer scale in 120ths.
+        assert_eq!(SurfaceScale::current(true, 2, None), SurfaceScale::Fractional(240));
+        assert_eq!(SurfaceScale::current(true, 2, Some(150)), SurfaceScale::Fractional(150));
+        assert_eq!(SurfaceScale::current(true, 1, Some(0)), SurfaceScale::Fractional(120));
+    }
+
+    #[test]
+    fn the_effective_factor_sizes_cells_and_glyphs() {
+        assert_eq!(SurfaceScale::Fractional(150).factor(), 1.25);
+        assert_eq!(SurfaceScale::Fractional(180).factor(), 1.5);
+        assert_eq!(SurfaceScale::Fractional(120).factor(), 1.0);
+        assert_eq!(SurfaceScale::Integer(2).factor(), 2.0);
+        assert_eq!(SurfaceScale::Integer(0).factor(), 1.0);
+        // The counter keeps its on-screen size at 1.25 on a 2560x1600 buffer.
+        let buffer = SurfaceScale::Fractional(150).buffer_size((2048, 1280));
+        assert!(counter_dot_cells(buffer, 960, 280, SurfaceScale::Fractional(150).factor()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod dpms_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
+
+    /// A fake `/sys/class/drm` under the system temp dir. Cleanup removes only
+    /// the files and directories it created, one by one: no recursive delete,
+    /// no symlinks.
+    struct FakeDrm {
+        root: PathBuf,
+        files: Vec<PathBuf>,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl FakeDrm {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ttfx-dpms-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).expect("fresh fake drm root");
+            Self { dirs: vec![root.clone()], root, files: Vec::new() }
+        }
+
+        fn connector(&mut self, entry: &str, status: Option<&str>, dpms: Option<&str>) -> PathBuf {
+            let dir = self.root.join(entry);
+            if !self.dirs.contains(&dir) {
+                std::fs::create_dir(&dir).unwrap();
+                self.dirs.push(dir.clone());
+            }
+            for (name, value) in [("status", status), ("dpms", dpms)] {
+                if let Some(value) = value {
+                    self.write(&dir.join(name), value);
+                }
+            }
+            dir
+        }
+
+        fn write(&mut self, path: &Path, value: &str) {
+            std::fs::write(path, format!("{value}\n")).unwrap();
+            if !self.files.iter().any(|f| f == path) {
+                self.files.push(path.to_path_buf());
+            }
+        }
+
+        fn remove(&mut self, path: &Path) {
+            std::fs::remove_file(path).unwrap();
+            self.files.retain(|f| f != path);
+        }
+
+        fn guard(&self, name: &str) -> DpmsGuard {
+            DpmsGuard::new(&self.root, Some(name.to_string()))
+        }
+    }
+
+    impl Drop for FakeDrm {
+        fn drop(&mut self) {
+            for file in &self.files {
+                let _ = std::fs::remove_file(file);
+            }
+            for dir in self.dirs.iter().rev() {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_off_blocks_the_swap() {
+        let mut drm = FakeDrm::new();
+        let dir = drm.connector("card1-HDMI-A-3", Some("connected"), Some("On"));
+        let mut guard = drm.guard("HDMI-A-3");
+        assert!(!guard.output_off(), "On");
+        drm.write(&dir.join("dpms"), "Off");
+        assert!(guard.output_off(), "Off is read on every check, never cached");
+        drm.write(&dir.join("dpms"), "Standby");
+        assert!(guard.output_off(), "Standby turns atomic KMS panels off too");
+        drm.write(&dir.join("dpms"), "Suspend");
+        assert!(guard.output_off());
+        drm.write(&dir.join("dpms"), "garbage");
+        assert!(!guard.output_off());
+        drm.write(&dir.join("dpms"), "Off");
+        assert!(guard.output_off());
+        drm.write(&dir.join("dpms"), "On");
+        assert!(!guard.output_off(), "the screen came back");
+    }
+
+    #[test]
+    fn missing_or_unreadable_state_never_blocks() {
+        let mut drm = FakeDrm::new();
+        // No connector of that name at all.
+        drm.connector("card0-DP-1", Some("connected"), Some("Off"));
+        assert!(!drm.guard("eDP-1").output_off());
+        // A connector without a dpms file.
+        drm.connector("card0-eDP-1", Some("connected"), None);
+        assert!(!drm.guard("eDP-1").output_off());
+        // The dpms file disappears after the scan.
+        let dir = drm.connector("card0-DP-2", Some("connected"), Some("Off"));
+        let mut guard = drm.guard("DP-2");
+        assert!(guard.output_off());
+        drm.remove(&dir.join("dpms"));
+        assert!(!guard.output_off(), "a vanished file reads as on");
+        // No root, no name, or a name that tries to leave the root.
+        assert!(!DpmsGuard::new(drm.root.join("absent"), Some("DP-1".into())).output_off());
+        assert!(!DpmsGuard::new(&drm.root, None).output_off());
+        assert!(!DpmsGuard::new(&drm.root, Some("../card0-DP-1".into())).output_off());
+    }
+
+    #[test]
+    fn only_connected_connectors_of_exactly_that_name_count() {
+        let mut drm = FakeDrm::new();
+        // A disconnected port of the same name on another GPU reads Off.
+        drm.connector("card0-DP-1", Some("disconnected"), Some("Off"));
+        let dir = drm.connector("card1-DP-1", Some("connected"), Some("On"));
+        // Neither a longer name sharing the suffix nor a non-card entry match.
+        drm.connector("card1-eDP-1", Some("connected"), Some("Off"));
+        drm.connector("renderD128-DP-1", Some("connected"), Some("Off"));
+        let mut guard = drm.guard("DP-1");
+        assert!(!guard.output_off());
+        drm.write(&dir.join("dpms"), "Off");
+        assert!(guard.output_off());
+        // Two connected connectors of one name: off only when both are.
+        drm.write(&drm.root.join("card0-DP-1").join("status"), "connected");
+        drm.write(&drm.root.join("card0-DP-1").join("dpms"), "On");
+        let mut both = drm.guard("DP-1");
+        assert!(!both.output_off());
+        drm.write(&drm.root.join("card0-DP-1").join("dpms"), "Off");
+        assert!(both.output_off());
+    }
+
+    #[test]
+    fn connector_names_match_card_prefixed_entries_only() {
+        assert!(connector_matches("card0-eDP-1", "eDP-1"));
+        assert!(connector_matches("card12-HDMI-A-3", "HDMI-A-3"));
+        assert!(!connector_matches("card0-eDP-1", "DP-1"));
+        assert!(!connector_matches("card-DP-1", "DP-1"));
+        assert!(!connector_matches("cardX-DP-1", "DP-1"));
+        assert!(!connector_matches("renderD128", "DP-1"));
+        assert!(!connector_matches("card0", "DP-1"));
+        assert!(dpms_reads_off("Off\n"));
+        assert!(!dpms_reads_off("off"));
+        assert!(!dpms_reads_off("On\n"));
+        assert!(dpms_reads_off("Standby\n"));
+        assert!(dpms_reads_off("Suspend\n"));
+        assert!(!dpms_reads_off(""));
     }
 }

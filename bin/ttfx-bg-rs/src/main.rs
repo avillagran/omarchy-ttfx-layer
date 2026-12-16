@@ -935,7 +935,35 @@ fn try_controller_lock() -> Option<std::fs::File> {
     }
 }
 
+/// What `CUDA_DISABLE_PERF_BOOST` should be set to, given its current value:
+/// `1` when unset, nothing when the user set it (even to an empty string).
+fn cuda_perf_boost_default(current: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    current.is_none().then_some("1")
+}
+
+/// Process-wide tuning that must happen before any thread, Wayland, EGL or GTK.
+fn tune_process() {
+    // NVIDIA's driver otherwise locks the GPU to its P2 performance state for
+    // as long as a GL/EGL context lives, which a background never needs. Other
+    // drivers ignore the variable. Set before any thread exists: the driver can
+    // start threads inside eglInitialize that read the environment, and
+    // setenv races with getenv on them.
+    if let Some(value) = cuda_perf_boost_default(std::env::var_os("CUDA_DISABLE_PERF_BOOST").as_deref()) {
+        std::env::set_var("CUDA_DISABLE_PERF_BOOST", value);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // glibc keeps freed memory resident by default: return the top of the
+        // heap to the OS as soon as it is free, and serve blocks from 128 KiB
+        // up (cell planes, atlas staging, frame buffers) with their own
+        // mappings, which are unmapped on free instead of being retained.
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 0);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+    }
+}
+
 fn main() -> Result<()> {
+    tune_process();
     let args: Vec<String> = std::env::args().collect();
     // One-shot config bump for the background switcher's +/- keys: adjust the
     // render resolution in state.json and print the new value. The running
@@ -7011,5 +7039,19 @@ mod native_sgr_cache_equivalence_tests {
             for key in render_profile::LEGACY_TRIALS{child.env(key,"1");}
             assert!(child.status().unwrap().success(),"profile={value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod process_tuning_tests {
+    use super::cuda_perf_boost_default;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cuda_perf_boost_is_disabled_only_when_the_user_left_it_unset() {
+        assert_eq!(cuda_perf_boost_default(None), Some("1"));
+        assert_eq!(cuda_perf_boost_default(Some(OsStr::new("0"))), None, "the user's 0 wins");
+        assert_eq!(cuda_perf_boost_default(Some(OsStr::new("1"))), None);
+        assert_eq!(cuda_perf_boost_default(Some(OsStr::new(""))), None, "an empty value is still the user's");
     }
 }

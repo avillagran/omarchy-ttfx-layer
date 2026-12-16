@@ -347,7 +347,8 @@ pub fn run(args: &[String]) -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         // Bound glibc per-thread malloc arenas so background worker threads do
-        // not retain megabytes of idle arena RSS.
+        // not retain megabytes of idle arena RSS. `main` already set the trim
+        // and mmap thresholds and CUDA_DISABLE_PERF_BOOST for every mode.
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
     let opts = parse(args)?;
