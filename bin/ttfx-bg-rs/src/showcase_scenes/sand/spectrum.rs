@@ -717,7 +717,7 @@ mod tests {
     #[ignore = "manual: writes PPM files"]
     fn sweep_stills() {
         use crate::neon_scenes::{Scene, Style};
-        use gtk4::cairo::{Context, Format, ImageSurface};
+        use pangocairo::cairo::{Context, Format, ImageSurface};
         let names = std::env::var("SCENES").unwrap_or_else(|_| "sand-clock-spectrum sand-clock-dust-devil".into());
         let sweep_y: f32 = std::env::var("SWEEP_Y").ok().and_then(|v| v.parse().ok()).unwrap_or(0.15);
         let dir = std::path::PathBuf::from(std::env::var("POSTER_DIR").unwrap_or_else(|_| "stills".into()));

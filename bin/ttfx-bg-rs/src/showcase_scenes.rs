@@ -2112,7 +2112,7 @@ impl SandFont {
     /// Rasterize a bold monospace face into grid cells. Cells are taller than
     /// wide, so the face is stretched by the cell aspect to keep its shapes.
     fn cairo(cols: usize, rows: usize, aspect: f32) -> Option<Self> {
-        use gtk4::cairo::{
+        use pangocairo::cairo::{
             Context, FontOptions, FontSlant, FontWeight, Format, HintMetrics, HintStyle,
             ImageSurface,
         };

@@ -875,7 +875,7 @@ pub(super) mod tests {
     /// scribble, rest, move off, circle, leave, then shake.
     pub(in super::super) fn script_stills(name: &str, snaps: &[f32]) {
         use crate::neon_scenes::{Scene, Style};
-        use gtk4::cairo::{Context, Format, ImageSurface};
+        use pangocairo::cairo::{Context, Format, ImageSurface};
         let dir = std::path::PathBuf::from(std::env::var("POSTER_DIR").unwrap_or_else(|_| "stills".into()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cols, rows) = (240usize, 68usize);

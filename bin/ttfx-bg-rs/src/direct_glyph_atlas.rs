@@ -1,5 +1,5 @@
 use anyhow::Result;
-use gtk4::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface};
+use pangocairo::cairo::{Context, FontSlant, FontWeight, Format, ImageSurface};
 use std::collections::{HashMap, VecDeque};
 
 use crate::DirectCell;
@@ -1454,7 +1454,7 @@ impl DirectGlyphAtlas {
                     if attrs & 2 != 0 {
                         // Cairo's toy monospace often lacks a distinct italic face.
                         // Shear the glyph geometry so italic remains visible there.
-                        cr.transform(gtk4::cairo::Matrix::new(
+                        cr.transform(pangocairo::cairo::Matrix::new(
                             1.0,
                             0.0,
                             -0.22,

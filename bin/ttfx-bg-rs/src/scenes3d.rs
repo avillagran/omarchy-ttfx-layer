@@ -4094,7 +4094,7 @@ pub(crate) mod tests {
     #[ignore = "manual: writes PNG files"]
     fn render_stills() {
         use crate::neon_scenes::{Scene, Style};
-        use gtk4::cairo::{Context, Format, ImageSurface};
+        use pangocairo::cairo::{Context, Format, ImageSurface};
         let names = std::env::var("SCENES").unwrap_or_else(|_| "event-horizon supernova solar-system abyss load-canyon neon-avenue packet-grid silicon".into());
         let snaps: Vec<f32> = std::env::var("SNAPS").unwrap_or_else(|_| "8".into()).split(',').filter_map(|v| v.trim().parse().ok()).collect();
         let dir = std::path::PathBuf::from(std::env::var("POSTER_DIR").unwrap_or_else(|_| "stills".into()));

@@ -772,7 +772,7 @@ mod tests {
     fn sweep_stills() {
         use super::super::{Sandbox, Toy};
         use crate::interactive_matrix::Sound;
-        use gtk4::cairo::{Context, Format, ImageSurface};
+        use pangocairo::cairo::{Context, Format, ImageSurface};
         let dir = std::path::PathBuf::from(std::env::var("POSTER_DIR").unwrap_or_else(|_| "stills".into()));
         std::fs::create_dir_all(&dir).unwrap();
         let (cols, rows, cw, chh) = (240usize, 68usize, 8., 17.);

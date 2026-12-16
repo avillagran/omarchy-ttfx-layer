@@ -13,8 +13,8 @@
 use std::ffi::{c_char, c_void, CString};
 
 use anyhow::{anyhow, Result};
-use gtk4::cairo::{Context, Format, ImageSurface};
-use gtk4::pango;
+use pangocairo::cairo::{Context, Format, ImageSurface};
+use pangocairo::pango;
 
 use crate::DirectCell;
 use crate::glyph_slot_cache::{FxBuildHasher, FxHashMap};

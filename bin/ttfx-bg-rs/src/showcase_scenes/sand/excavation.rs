@@ -1518,7 +1518,7 @@ impl Play for Excavation {
 #[cfg(test)]
 pub(super) mod stills {
     use crate::interactive_matrix::Sound;
-    use gtk4::cairo::{Context, Format, ImageSurface};
+    use pangocairo::cairo::{Context, Format, ImageSurface};
 
     /// The cursor at time `t` for a named path, in 0..1 screen units.
     pub fn path(kind: &str, t: f32) -> Option<(f32, f32)> {

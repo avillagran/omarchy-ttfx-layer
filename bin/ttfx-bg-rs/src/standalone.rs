@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use gtk4::pango::{self, prelude::FontMapExt};
+use pangocairo::pango::{self, prelude::FontMapExt};
 
 use crate::{
     fps_governor, frame_wakeup, is_valid_effect, log_dbg, measured_grid, run_direct_render_with_input, wl_layer,

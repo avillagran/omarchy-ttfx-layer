@@ -18,8 +18,11 @@
 mod asm_direct_bridge;
 mod audio_spectrum;
 mod bars_layout;
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod direct_glyph_atlas;
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod frame_cadence;
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod frame_handoff;
 mod fps_governor;
 mod standalone;
@@ -30,6 +33,7 @@ mod neon_scenes;
 mod showcase_scenes;
 mod scenes3d;
 mod standalone_config;
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod frame_wakeup;
 mod gpu_grid;
 mod gpu_scene;
@@ -37,6 +41,7 @@ mod horizon_gpu;
 mod render_profile;
 mod glyph_slot_cache;
 mod occlusion;
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod wl_layer;
 mod presentation_probe;
 mod producer_probe;
@@ -46,19 +51,25 @@ mod gpu_upload_cache;
 mod gpu_cell_quads;
 mod gpu_timer;
 mod gpu_axis_lookup;
+#[cfg(feature = "gtk-layer")]
 mod pixel_paintable;
 use ttfx_bg_rs::opaque_bgra;
 mod wordmark;
 use asm_direct_bridge::{DirectCell, FrameSink};
+#[cfg(feature = "gtk-layer")]
 use direct_glyph_atlas::{DirectGlyphAtlas, RetainedPixels};
 
 use anyhow::Result;
+#[cfg(feature = "gtk-layer")]
 use gtk4::gdk;
+#[cfg(feature = "gtk-layer")]
 use gtk4::prelude::*;
+#[cfg(feature = "gtk-layer")]
 use gtk4_layer_shell::{Edge, Layer, LayerShell};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+#[cfg(feature = "gtk-layer")]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -426,12 +437,14 @@ const DEFAULT_EFFECTS: [&str; 8] = [
 const DEFAULT_BYLINE: &str = "By x.com/avillagran";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 enum RenderBackend {
     Vte,
     Direct,
     Gpu,
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn render_backend_from_value(value: Option<&str>) -> RenderBackend {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("direct") => RenderBackend::Direct,
@@ -440,6 +453,7 @@ fn render_backend_from_value(value: Option<&str>) -> RenderBackend {
     }
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn render_backend() -> RenderBackend {
     render_backend_from_value(std::env::var("TTFX_BG_RENDERER").ok().as_deref())
 }
@@ -901,6 +915,7 @@ fn arg_value(args: &[String], key: &str) -> Option<String> {
     None
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn arm_parent_death_signal() {
     let parent = unsafe { libc::getppid() };
     if parent <= 1 {
@@ -915,6 +930,7 @@ fn arm_parent_death_signal() {
     }
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn try_controller_lock() -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
     let base = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
@@ -985,7 +1001,21 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     // omarchy-bg-live's `ttfx` source: one output, no plugin state or lock.
-    if standalone::invoked_as_standalone(&args[0]) || args.iter().any(|a| a == "--standalone") {
+    if standalone::invoked_as_standalone(&args[0])
+        || args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--standalone"
+                    | "--neon-scene"
+                    | "--effects"
+                    | "--interactive-tunnel"
+                    | "--interactive-matrix"
+                    | "--interactive-eye"
+                    | "--capabilities"
+                    | "--probe"
+            )
+        })
+    {
         return standalone::run(&args);
     }
     fps_governor::start(
@@ -1084,6 +1114,19 @@ fn main() -> Result<()> {
         return run_preview_daemon(args.iter().any(|a|a=="--ambient-preview"));
     }
 
+    #[cfg(not(feature = "gtk-layer"))]
+    {
+        return standalone::run(&args);
+    }
+
+    #[cfg(feature = "gtk-layer")]
+    {
+        run_gtk_controller()
+    }
+}
+
+#[cfg(feature = "gtk-layer")]
+fn run_gtk_controller() -> Result<()> {
     arm_parent_death_signal();
     let _controller_lock = match try_controller_lock() {
         Some(lock) => lock,
@@ -1273,6 +1316,7 @@ fn main() -> Result<()> {
 
 // Signature of the current monitor set: count + geometry + scale. Rebuilds
 // only happen when this actually changes.
+#[cfg(feature = "gtk-layer")]
 fn monitor_signature() -> String {
     let display = match gdk::Display::default() {
         Some(d) => d,
@@ -1313,13 +1357,16 @@ fn log_dbg(msg: &str) {
     eprintln!("{msg}");
 }
 
+#[cfg(feature = "gtk-layer")]
 const LAYER_STOP_KEY: &str = "ttfx-layer-stop";
 
+#[cfg(feature = "gtk-layer")]
 struct LayerStopHandle {
     stop: Arc<AtomicBool>,
     wakeup: Arc<frame_wakeup::FrameWakeup>,
 }
 
+#[cfg(feature = "gtk-layer")]
 fn rebuild_layers(
     windows: &Rc<RefCell<Vec<gtk4::ApplicationWindow>>>,
     self_bin: &str,
@@ -1370,6 +1417,7 @@ fn rebuild_layers(
     }
 }
 
+#[cfg(feature = "gtk-layer")]
 fn spawn_layer_for_monitor(
     monitor: &gdk::Monitor,
     self_bin: &str,
@@ -1392,7 +1440,7 @@ fn spawn_layer_for_monitor(
 
 // Builds without the `vte` feature do not link libvte, which a fresh Omarchy
 // does not install. They fall back to the GPU layer, then the direct renderer.
-#[cfg(not(feature = "vte"))]
+#[cfg(all(feature = "gtk-layer", not(feature = "vte")))]
 fn spawn_vte_layer_for_monitor(
     monitor: &gdk::Monitor,
     _self_bin: &str,
@@ -1560,14 +1608,17 @@ fn consume_direct_snapshot(
     frame_handoff::consume_latest(snapshot, generation, consumed, visible, false).new_frame
 }
 
+#[cfg(feature = "gtk-layer")]
 fn memory_texture_bytes_owned(pixels: Vec<u8>) -> gtk4::glib::Bytes {
     gtk4::glib::Bytes::from_owned(pixels)
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn bounded_damage_policy(effect: &str, requested: Option<&str>) -> bool {
     requested == Some("bounded") && effect == "wave"
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn direct_retained_raster(effect: &str, requested: Option<&str>) -> bool {
     // Native effects with dense/changing frames regressed in the same-binary
     // FULL/retained audit. Keep their full raster without changing publication,
@@ -1575,6 +1626,7 @@ fn direct_retained_raster(effect: &str, requested: Option<&str>) -> bool {
     requested == Some("retained") && !matches!(effect, "fire" | "life" | "matrix" | "rain" | "wave")
 }
 
+#[cfg(feature = "gtk-layer")]
 fn direct_memory_format(transparent: bool, opaque_requested: bool) -> gdk::MemoryFormat {
     // The opaque raster path fills every pixel's alpha with 255. RGBX describes
     // those same bytes while allowing GSK to infer opaque texture/surface regions.
@@ -1588,6 +1640,7 @@ fn direct_memory_format(transparent: bool, opaque_requested: bool) -> gdk::Memor
 // Direct backend: the effect owns a headless Screen and publishes only its latest
 // sparse cell grid. GTK reads the newest grid on the compositor's frame
 // clock, without a fixed application FPS target or accumulating ANSI work.
+#[cfg(feature = "gtk-layer")]
 fn spawn_direct_layer_for_monitor(
     monitor: &gdk::Monitor,
     cfg: &Config,
@@ -1987,6 +2040,7 @@ fn spawn_direct_layer_for_monitor(
 // backend, but the background surface is our own Wayland layer drawn with GLES
 // (see wl_layer.rs), so each frame reports only the changed rectangles to the
 // compositor. GTK keeps an unmapped window as the handle rebuild_layers closes.
+#[cfg(feature = "gtk-layer")]
 fn spawn_gpu_wayland_layer_for_monitor(
     monitor: &gdk::Monitor,
     cfg: &Config,
@@ -4321,6 +4375,7 @@ fn run_ttfx_asm_direct(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 fn run_direct_render(
     cfg: &Config,
     effect: &str,
@@ -6101,6 +6156,7 @@ mod direct_frame_tests {
         }
     }
 
+    #[cfg(feature = "gtk-layer")]
     #[test]
     fn opaque_texture_format_only_applies_to_an_opaque_framebuffer() {
         for (transparent, requested, expected) in [
@@ -6113,6 +6169,7 @@ mod direct_frame_tests {
         }
     }
 
+    #[cfg(feature = "gtk-layer")]
     #[test]
     fn owned_texture_bytes_preserve_pixels_without_a_second_copy() {
         let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
@@ -6154,7 +6211,7 @@ mod direct_frame_tests {
 
     #[test]
     fn atlas_paints_rgb_cells_and_keeps_empty_background_transparent() {
-        let mut atlas = DirectGlyphAtlas::new(4, 7, 6.0);
+        let mut atlas = crate::direct_glyph_atlas::DirectGlyphAtlas::new(4, 7, 6.0);
         let cells = [DirectCell::styled(1, 0, '█', (200, 100, 50), 0)];
         let mut surface = atlas.rasterize(&cells, 2, 1, 8, 7, true).unwrap();
         surface.flush();
@@ -6813,6 +6870,7 @@ mod publication_wakeup_tests {
         frame_wakeup::set_current(None);
     }
 
+    #[cfg(feature = "gtk-layer")]
     #[test]
     fn local_fd_source_drains_events_and_removal_releases_its_fd_owner() {
         let context = gtk4::glib::MainContext::default();
