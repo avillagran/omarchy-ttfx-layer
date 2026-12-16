@@ -366,8 +366,6 @@ pub fn notify_stop() {
     hidden_cv().notify_all();
 }
 
-/// Block the producer while its monitor is hidden. Returns at once when
-/// visible or when `stop` is set.
 /// Return free malloc pages to the kernel, e.g. after a producer drops its
 /// per-cell buffers for the time its output is hidden.
 pub fn trim_heap() {
@@ -383,6 +381,8 @@ pub fn trim_heap() {
     }
 }
 
+/// Block the producer while its monitor is hidden. Returns at once when
+/// visible or when `stop` is set.
 pub fn wait_while_hidden(stop: &AtomicBool) {
     let Some(name) = current_monitor() else { return };
     let mut guard = match hidden_set().lock() {
