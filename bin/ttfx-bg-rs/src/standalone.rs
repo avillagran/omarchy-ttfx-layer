@@ -267,6 +267,29 @@ fn hyprland_output_size(output: Option<&str>) -> Result<(i32, i32, f64)> {
     ))
 }
 
+fn parse_refresh_rate(raw: Option<&str>) -> Option<f64> {
+    let hz = raw?.trim().parse::<f64>().ok()?;
+    (hz.is_finite() && (1.0..=1000.0).contains(&hz)).then_some(hz)
+}
+
+fn output_refresh_rate_with(
+    ambient_env: Option<&str>,
+    legacy_env: Option<&str>,
+    fallback: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    parse_refresh_rate(ambient_env)
+        .or_else(|| parse_refresh_rate(legacy_env))
+        .or_else(fallback)
+}
+
+/// Refresh rate of an output, from `OMARCHY_AMBIENT_REFRESH` when the
+/// supervisor already queried it, else from Hyprland.
+fn output_refresh_rate(output: Option<&str>) -> Option<f64> {
+    let ambient = std::env::var("OMARCHY_AMBIENT_REFRESH").ok();
+    let legacy = std::env::var("OMARCHY_BG_LIVE_REFRESH").ok();
+    output_refresh_rate_with(ambient.as_deref(), legacy.as_deref(), || hyprland_refresh_rate(output))
+}
+
 /// Refresh rate of an output, from Hyprland.
 fn hyprland_refresh_rate(output: Option<&str>) -> Option<f64> {
     let out = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output().ok()?;
@@ -384,7 +407,7 @@ pub fn run(args: &[String]) -> Result<()> {
         .flatten()
         .map(|path| fps_governor::DensityLearning { density: fps_governor::recall_density(&path), path });
     let density = learning.as_ref().map_or(opts.density, |l| l.density);
-    let top = fps_governor::top_level(hyprland_refresh_rate(opts.output.as_deref()));
+    let top = fps_governor::top_level(output_refresh_rate(opts.output.as_deref()));
     fps_governor::start_remembering(mode, fps_governor::memory_path(&scene), work, top, learning, |line| log_dbg(&line));
 
     let (width, height, scale) = match opts.size {
@@ -951,5 +974,37 @@ mod tests {
     fn rotation_has_a_floor() {
         let o = parse(&args(&["--rotate", "1"])).unwrap();
         assert_eq!(o.rotate, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn omarchy_ambient_refresh_skips_hyprctl_and_invalid_values_fall_back() {
+        for (raw, expected) in [("120.0", 120.0), (" 59.94 ", 59.94), ("144", 144.0)] {
+            let mut forked = false;
+            let got = output_refresh_rate_with(Some(raw), Some("60.0"), || {
+                forked = true;
+                Some(60.0)
+            });
+            assert_eq!(got, Some(expected));
+            assert!(!forked, "valid OMARCHY_AMBIENT_REFRESH={raw:?} must skip hyprctl fork");
+        }
+        let mut forked_legacy = false;
+        assert_eq!(
+            output_refresh_rate_with(None, Some("90.0"), || {
+                forked_legacy = true;
+                Some(60.0)
+            }),
+            Some(90.0)
+        );
+        assert!(!forked_legacy);
+
+        for invalid in [None, Some(""), Some("0"), Some("-60"), Some("1000.1"), Some("NaN"), Some("inf"), Some("auto")] {
+            let mut forked = false;
+            let got = output_refresh_rate_with(invalid, None, || {
+                forked = true;
+                Some(75.0)
+            });
+            assert_eq!(got, Some(75.0), "invalid={invalid:?}");
+            assert!(forked, "invalid={invalid:?} must fall back to hyprctl");
+        }
     }
 }
