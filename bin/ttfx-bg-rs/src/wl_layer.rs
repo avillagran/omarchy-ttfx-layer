@@ -726,6 +726,8 @@ pub fn run(
     let consumed = std::cell::Cell::new(0u64);
     let mut dirty = true;
     let mut warmup_draws = 0u8;
+    // `gpu_grid::shader_compiles()` when the compiler was last released.
+    let mut released_compiles = 0u64;
     let mut buffer = (0, 0);
     let mut logical: Option<(u32, u32)> = None;
     let mut surface_scale = SurfaceScale::current(fractional, scale, state.preferred_scale_120);
@@ -795,7 +797,9 @@ pub fn run(
                         unsafe { egl.ensure_surface(&surface, size.0, size.1)? };
                         if pipeline.is_none() {
                             crate::gpu_grid::load_gl();
+                            crate::mem_report::log("egl-surface");
                             pipeline = Some(unsafe { GpuPipeline::with_profile(true, profile)? });
+                            crate::mem_report::log("pipeline-compiled");
                             if state.probe.is_some() && std::env::var("TTFX_BG_GPU_TIMING").as_deref()==Ok("1"){unsafe{pipeline.as_mut().unwrap().enable_timing();}}
                         }
                         if spec.opaque {
@@ -899,7 +903,7 @@ pub fn run(
                             }
                         }
                         if compiled_any {
-                            trim_glibc_heap();
+                            released_compiles = release_compiler_and_trim();
                         }
                     }
                 }
@@ -1189,8 +1193,12 @@ pub fn run(
                                 if warmup_draws < 2 {
                                     warmup_draws += 1;
                                     if warmup_draws == 2 {
-                                        trim_glibc_heap();
+                                        released_compiles = release_compiler_and_trim();
                                     }
+                                } else if crate::gpu_grid::shader_compiles() != released_compiles {
+                                    // A later compile (scene switch, atlas or
+                                    // backend rebuild) brought the compiler back.
+                                    released_compiles = release_compiler_and_trim();
                                 }
                                 if let Some(p) = state.probe.as_mut() {
                                     let t4 = std::time::Instant::now();
@@ -1425,6 +1433,19 @@ fn cap_clip_rects(clip_buf: &mut Vec<[i32; 4]>, shown: Option<&[[i32; 4]]>, max_
             }
         }
     }
+}
+
+/// Release the driver's shader-compiler state, then return the freed heap
+/// pages to the kernel. Returns the compile count it covered. Call only with
+/// the layer's GL context current.
+fn release_compiler_and_trim() -> u64 {
+    let compiles = crate::gpu_grid::shader_compiles();
+    // SAFETY: called on the layer thread after `GpuPipeline` creation, while
+    // the EGL context made current by `Egl::ensure_surface` is still current.
+    unsafe { crate::gpu_grid::release_shader_compiler() };
+    trim_glibc_heap();
+    crate::mem_report::log("compiler-released");
+    compiles
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

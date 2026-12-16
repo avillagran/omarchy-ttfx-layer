@@ -1670,7 +1670,30 @@ void main() {
 }
 "#;
 
+/// GLSL compiles run so far on this process's GL thread(s). The layer
+/// compares it with the count at its last [`release_shader_compiler`] to
+/// release Mesa's compiler state once after each burst of compiles.
+static SHADER_COMPILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many shaders have been compiled so far.
+pub fn shader_compiles() -> u64 {
+    SHADER_COMPILES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tell the driver no more shaders are expected for now. On Mesa this drops
+/// the context's reference to the GLSL built-in function library and type
+/// singleton (`_mesa_glsl_builtin_functions_decref`), a large ralloc'd IR
+/// tree that otherwise stays resident for the life of the process; the next
+/// compile rebuilds it on demand, so this only costs time on a later compile.
+/// A no-op on drivers without the entry point. The context must be current.
+pub unsafe fn release_shader_compiler() {
+    if gl::ReleaseShaderCompiler::is_loaded() {
+        gl::ReleaseShaderCompiler();
+    }
+}
+
 unsafe fn compile(kind: u32, header: &str, body: &str) -> Result<u32> {
+    SHADER_COMPILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let shader = gl::CreateShader(kind);
     let source = CString::new(format!("{header}{body}"))?;
     gl::ShaderSource(shader, 1, &source.as_ptr(), std::ptr::null());
@@ -1692,8 +1715,7 @@ unsafe fn link(vs: u32, fs: u32) -> Result<u32> {
     gl::AttachShader(program, vs);
     gl::AttachShader(program, fs);
     gl::LinkProgram(program);
-    gl::DeleteShader(vs);
-    gl::DeleteShader(fs);
+    detach_and_delete(program, vs, fs);
     let mut ok = 0;
     gl::GetProgramiv(program, gl::LINK_STATUS, &mut ok);
     if ok == 0 {
@@ -1701,6 +1723,17 @@ unsafe fn link(vs: u32, fs: u32) -> Result<u32> {
         return Err(anyhow!("shader program failed to link"));
     }
     Ok(program)
+}
+
+/// After `glLinkProgram` the program owns its linked code. Detaching lets the
+/// already-deleted shader objects actually be freed (Mesa keeps a deleted but
+/// attached `gl_shader`, with its source and compiled IR, until the program
+/// is deleted); a linked program never needs its shader objects again.
+unsafe fn detach_and_delete(program: u32, vs: u32, fs: u32) {
+    gl::DetachShader(program, vs);
+    gl::DetachShader(program, fs);
+    gl::DeleteShader(vs);
+    gl::DeleteShader(fs);
 }
 
 fn shader_header(gles: bool) -> &'static str {
@@ -2248,8 +2281,7 @@ impl GpuPipeline {
         gl::AttachShader(program, vs);
         gl::AttachShader(program, fs);
         gl::LinkProgram(program);
-        gl::DeleteShader(vs);
-        gl::DeleteShader(fs);
+        detach_and_delete(program, vs, fs);
         let mut ok = 0;
         gl::GetProgramiv(program, gl::LINK_STATUS, &mut ok);
         if ok == 0 {

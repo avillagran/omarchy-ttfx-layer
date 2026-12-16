@@ -428,6 +428,7 @@ pub fn run(args: &[String]) -> Result<()> {
         // Reclaim temporary Pango font-measurement allocations right after grid setup.
         malloc_trim(0);
     }
+    crate::mem_report::log("grid");
     let cfg = Config {
         effects: opts.effects.clone(),
         audio: opts.audio,

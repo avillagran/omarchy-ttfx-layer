@@ -67,6 +67,14 @@ pub(crate) struct Scene {
     exhaustive: bool,
 }
 impl Scene {
+    /// Drop the per-cell scratch rasters while the output is hidden; see
+    /// [`crate::showcase_scenes::Showcase::release_scratch`].
+    fn release_scratch(&self) {
+        self.raster.borrow_mut().take();
+        if let Some(show) = &self.showcase {
+            show.release_scratch();
+        }
+    }
     pub(crate) fn new(style: Style) -> Self {
         Self {
             style,
@@ -2216,6 +2224,13 @@ pub fn run(
     eprintln!("neon scene: {style:?}, audio reactive");
     while !stop.load(Ordering::Acquire) {
         if crate::occlusion::hidden() {
+            // Nothing is drawn while hidden: hand the per-cell buffers back.
+            // The first frame after reveal allocates them again from scratch,
+            // the same state a fresh scene starts from.
+            scene.release_scratch();
+            cells = Vec::new();
+            plane = crate::frame_handoff::CellPlane::default();
+            crate::occlusion::trim_heap();
             crate::occlusion::wait_while_hidden(&stop);
             if stop.load(Ordering::Acquire) {
                 break;

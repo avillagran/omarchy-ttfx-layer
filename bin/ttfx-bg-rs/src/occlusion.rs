@@ -368,6 +368,21 @@ pub fn notify_stop() {
 
 /// Block the producer while its monitor is hidden. Returns at once when
 /// visible or when `stop` is set.
+/// Return free malloc pages to the kernel, e.g. after a producer drops its
+/// per-cell buffers for the time its output is hidden.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        // SAFETY: `malloc_trim` is thread-safe in glibc.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 pub fn wait_while_hidden(stop: &AtomicBool) {
     let Some(name) = current_monitor() else { return };
     let mut guard = match hidden_set().lock() {

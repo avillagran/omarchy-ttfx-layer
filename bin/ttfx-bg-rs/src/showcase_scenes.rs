@@ -2867,6 +2867,12 @@ impl Showcase {
             raster: std::cell::RefCell::new(None),
         }
     }
+    /// Drop the reusable per-cell raster (about 12 bytes a cell) while the
+    /// output is hidden. The next frame builds a fresh one, exactly as after
+    /// a resize: every drained cell already returns to the fresh state.
+    pub(crate) fn release_scratch(&self) {
+        self.raster.borrow_mut().take();
+    }
     pub(crate) fn step(&mut self, dt: f32, pointer: Option<(f32, f32)>, sound: Sound) {
         let dt = dt.clamp(0., 0.1);
         let drive = |v: f32| 1. - (-3. * v.clamp(0., 1.)).exp();
@@ -3024,6 +3030,27 @@ impl Showcase {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn released_scratch_redraws_bit_exact() {
+        // Dropping the raster while hidden must not change a single cell:
+        // each frame is drawn once on the reused raster and once on a fresh
+        // one, and both hand-overs must match cell for cell and print for print.
+        let (cols, rows, aspect) = (160, 48, 1.75);
+        for name in Kind::ALL {
+            let mut s = Showcase::new(Kind::parse(name).unwrap());
+            for frame in 0..8 {
+                s.step(0.05, Some((0.4, -0.2)), Sound { bass: 0.5, treble: 0.4 });
+                let (mut reused, mut fresh) = (vec![], vec![]);
+                let a = s.draw_frame(cols, rows, aspect, &mut reused, None);
+                s.release_scratch();
+                assert!(s.raster.borrow().is_none(), "{name}");
+                let b = s.draw_frame(cols, rows, aspect, &mut fresh, None);
+                assert_eq!(a, b, "{name} frame {frame}");
+                assert_eq!(reused, fresh, "{name} frame {frame}");
+            }
+        }
+    }
 
     #[test]
     fn fish_stay_in_the_tank_and_the_school_flees_the_cursor() {

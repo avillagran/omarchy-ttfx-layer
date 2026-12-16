@@ -43,6 +43,7 @@ mod glyph_slot_cache;
 mod occlusion;
 #[cfg_attr(not(feature = "gtk-layer"), allow(dead_code))]
 mod wl_layer;
+mod mem_report;
 mod presentation_probe;
 mod producer_probe;
 mod native_publication;
