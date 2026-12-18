@@ -566,7 +566,7 @@ pub fn run(args: &[String]) -> Result<()> {
     layer_stop.store(true, Ordering::Release);
     wakeup.wake_raw();
     crate::occlusion::notify_stop();
-    if let Some(tracker) = pointer_tracker { let _ = tracker.join(); }
+    if let Some(tracker) = pointer_tracker { tracker.thread().unpark(); let _ = tracker.join(); }
     crate::occlusion::set_current(None);
     let _ = wakeup.drain();
     match layer.join() {

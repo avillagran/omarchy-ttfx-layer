@@ -97,7 +97,15 @@ pub fn track_global(pointer:Arc<PointerState>, stop:Arc<AtomicBool>, output:Opti
             };
             // No faster than the scene draws: a sample between frames is never seen.
             let period=Duration::from_secs_f64(1./hz);
-            if let Some(rest)=period.checked_sub(begin.elapsed()) { std::thread::sleep(rest); }
+            // Parked rather than asleep, so shutdown unparks it at once instead
+            // of waiting out up to 250 ms at rest (and an early unpark only
+            // re-checks the deadline: the sampling cadence is unchanged).
+            let deadline=begin+period;
+            while !stop.load(Ordering::Acquire) {
+                let now=Instant::now();
+                if now>=deadline { break; }
+                std::thread::park_timeout(deadline-now);
+            }
         }
         pointer.leave();
         crate::occlusion::set_current(None);

@@ -1073,17 +1073,26 @@ fn parse_power_profile(text: &str) -> PowerProfile {
     }
 }
 
+/// `busctl get-property` prints a string property as `s "power-saver"`.
+fn parse_busctl_profile(text: &str) -> Option<PowerProfile> {
+    let value = text.trim().strip_prefix("s ")?.trim().strip_prefix('"')?.strip_suffix('"')?;
+    Some(parse_power_profile(value))
+}
+
 /// Reads the system power profile with zero forks via ACPI `platform_profile`,
-/// falling back to `powerprofilesctl get` at most once every `PROFILE_POLL`.
+/// falling back at most once every `PROFILE_POLL` to the daemon's D-Bus
+/// property through `busctl` (a few milliseconds), and to `powerprofilesctl
+/// get` (a Python start, ~0.2 s of CPU on an Ivy Bridge) only without it.
 struct PowerProfileReader {
     last_cmd: Option<Instant>,
     cached: PowerProfile,
     cmd_missing: bool,
+    busctl_missing: bool,
 }
 
 impl PowerProfileReader {
     fn new() -> Self {
-        Self { last_cmd: None, cached: PowerProfile::Normal, cmd_missing: false }
+        Self { last_cmd: None, cached: PowerProfile::Normal, cmd_missing: false, busctl_missing: false }
     }
 
     fn read(&mut self) -> PowerProfile {
@@ -1099,6 +1108,29 @@ impl PowerProfileReader {
             return self.cached;
         }
         self.last_cmd = Some(Instant::now());
+        if !self.busctl_missing {
+            match std::process::Command::new("busctl")
+                .args([
+                    "--system",
+                    "get-property",
+                    "net.hadess.PowerProfiles",
+                    "/net/hadess/PowerProfiles",
+                    "net.hadess.PowerProfiles",
+                    "ActiveProfile",
+                ])
+                .stderr(std::process::Stdio::null())
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    if let Some(profile) = parse_busctl_profile(&String::from_utf8_lossy(&out.stdout)) {
+                        self.cached = profile;
+                        return profile;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.busctl_missing = true,
+                _ => {}
+            }
+        }
         match std::process::Command::new("powerprofilesctl")
             .arg("get")
             .stderr(std::process::Stdio::null())
@@ -1733,6 +1765,10 @@ mod tests {
         assert_eq!(parse_power_profile("power-saver\n"), PowerProfile::PowerSaver);
         assert_eq!(parse_power_profile("balanced\n"), PowerProfile::Normal);
         assert_eq!(parse_power_profile("performance\n"), PowerProfile::Normal);
+        assert_eq!(parse_busctl_profile("s \"power-saver\"\n"), Some(PowerProfile::PowerSaver));
+        assert_eq!(parse_busctl_profile("s \"balanced\"\n"), Some(PowerProfile::Normal));
+        assert_eq!(parse_busctl_profile(""), None);
+        assert_eq!(parse_busctl_profile("Failed to get property"), None);
 
         let dir = std::env::temp_dir().join(format!("ttfx-lowbat-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

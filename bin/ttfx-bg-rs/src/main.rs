@@ -4984,7 +4984,7 @@ fn preview_worker(
             let period = if scene.is_some() {requested_period.min(Duration::from_millis(100))} else {Duration::from_nanos(16_666_667)};
             if let Some(rest)=period.checked_sub(now.elapsed()){std::thread::sleep(rest);}
         }
-        if let Some(t)=tracker {let _=t.join();}return;
+        if let Some(t)=tracker {t.thread().unpark();let _=t.join();}return;
     }
     if is_ttfx_effect(&fx) {
         // Catalog effect via the vendored engine; frame strings feed the grid.
