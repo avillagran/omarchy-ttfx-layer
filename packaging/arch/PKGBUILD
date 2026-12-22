@@ -1,45 +1,50 @@
 # Maintainer: Andrés Villagrán <andres@villagranquiroz.cl>
 
 pkgname=omarchy-ttfx-layer
-pkgver=0.5.2
+pkgver=0.5.3
 pkgrel=1
 pkgdesc='The ttfx text effects drawn by the GPU on a Wayland layer, one per output, as a background or a screensaver'
 arch=('x86_64' 'aarch64')
 url='https://github.com/avillagran/omarchy-ttfx-layer'
 license=('MIT')
-depends=('gtk4' 'gtk4-layer-shell' 'pango' 'cairo' 'glib2' 'libglvnd' 'wayland')
-makedepends=('git' 'rust')
+depends=('gcc-libs' 'glibc' 'pango' 'cairo' 'glib2' 'libglvnd' 'wayland')
+makedepends=('cargo' 'pkgconf')
 makedepends_x86_64=('nasm')
 optdepends=(
   'hyprland: output size and scale without --width/--height/--scale'
   'omarchy-ambient: runs it as the Omarchy Effects background and screensaver'
 )
-source=("git+$url.git#tag=v$pkgver")
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
-_crate=$pkgname/bin/ttfx-bg-rs
+_crate=$pkgname-$pkgver/bin/ttfx-bg-rs
 
 prepare() {
   cd "$_crate"
-  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
 }
 
 build() {
   cd "$_crate"
-  # Without the vte feature the binary does not link libvte: only the GPU layer.
+  # Without default features (vte, gtk-layer) the binary is pure Wayland/GLES3
+  # with zero GTK4, gtk4-layer-shell, or VTE linkage.
+  export CARGO_TARGET_DIR=target
   cargo build --release --frozen --no-default-features
 }
 
 check() {
   cd "$_crate"
   # The suite shares FreeType state between tests, so it runs one at a time.
+  export CARGO_TARGET_DIR=target
   cargo test --release --frozen --no-default-features -- --test-threads=1
 }
 
 package() {
-  cd "$_crate"
+  cd "$pkgname-$pkgver"
   # The program selects its standalone mode from this name.
-  install -Dm755 target/release/ttfx-bg-rs "$pkgdir/usr/bin/omarchy-ttfx-layer"
-  install -Dm644 "$srcdir/$pkgname/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 "$srcdir/$pkgname/ttfx-src/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE.ttfx"
+  install -Dm755 bin/ttfx-bg-rs/target/release/ttfx-bg-rs "$pkgdir/usr/bin/omarchy-ttfx-layer"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 ttfx-src/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE.ttfx"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }
