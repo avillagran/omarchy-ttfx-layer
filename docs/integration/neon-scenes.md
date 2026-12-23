@@ -267,6 +267,15 @@ Other helpers: `face` (the sand clock's Cairo face fitted to any box), `stamp`
   written again digit by digit.
   Beats pulse through the water, a drop sends a big wave.
 
+Scenes, the tunnel, the eye and Matrix are drawn in the active Omarchy theme's
+colors and ease into a new theme live, without a restart. Each hue lands on the
+theme's color of the same name (red stays the theme's red, so a hot core still
+reads as hot), greys run from the theme's background to its foreground, and a
+light theme turns the scene into ink on paper. A hue the theme paints grey takes
+its accent. `--colors original`, or `OMARCHY_AMBIENT_SETTING_COLORS=original`,
+keeps the colors a scene was written in. The mapping is a 32³ table built only
+when the theme changes, and one texture fetch per glyph pixel after that.
+
 `--resolution auto` picks the grid from the display: cell density follows its
 scale, capped at about 360 columns, because the renderer's cost follows the size
 of the grid rather than the cells a scene draws.

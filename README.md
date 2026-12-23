@@ -11,6 +11,7 @@ omarchy-ttfx-layer --output <name> --layer bottom|overlay --keyboard none|exclus
                    [--effects a,b,c] [--rotate <seconds>] [--fps auto|<n>]
                    [--text <wordmark> | --text-file <UTF-8 path>] [--audio] [--namespace <ns>]
                    [--width <px> --height <px> --scale <n>] [--resolution <1-8>]
+                   [--colors theme|original]
 ```
 
 The effects run in-process on the vendored `ttfx` engine (`ttfx-src/`; on

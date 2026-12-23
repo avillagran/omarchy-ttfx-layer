@@ -48,6 +48,7 @@ mod presentation_probe;
 mod producer_probe;
 mod native_publication;
 mod native_palette;
+mod theme_grade;
 mod gpu_upload_cache;
 mod gpu_cell_quads;
 mod gpu_timer;
@@ -797,6 +798,11 @@ fn parse_hex_color(hex: &str) -> Option<(u8, u8, u8)> {
 // Read the active Omarchy theme's colors.toml and return a map of color name -> ANSI code.
 // Returns empty map if the theme file can't be read (graceful degradation to hardcoded colors).
 fn read_theme_colors() -> Vec<(String, String)> {
+    // The copy of the current theme also covers the ones the user installed,
+    // which never appear under OMARCHY_PATH.
+    if let Some(colors) = theme_grade::current_colors_path().and_then(|path| std::fs::read_to_string(path).ok()) {
+        return parse_theme_colors(&colors);
+    }
     let theme_name_path =
         std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
             .join(".local/state/omarchy/current/theme.name");
@@ -2087,6 +2093,7 @@ fn spawn_gpu_wayland_layer_for_monitor(
         cell_px,
         opaque: !cfg.transparent_background,
         show_fps: cfg.show_fps,
+        theme_colors: false,
         gpu_scene: None,
         fingerprint: None,
         plane_channel: None,

@@ -1442,6 +1442,10 @@ pub struct GpuPipeline {
     timer: Option<crate::gpu_timer::Timer>,
     timer_events: Vec<serde_json::Value>,
     program: u32,
+    /// The theme's color table and what black becomes in it, once there is one.
+    grade: Option<(u32, [f32; 3])>,
+    /// The programs already told about the current table.
+    grade_sent: Vec<u32>,
     vao: u32,
     fg_tex: u32,
     bg_tex: u32,
@@ -1629,6 +1633,10 @@ void main() {
 }
 "#;
 
+/// The texture unit of the theme's color table; the others hold cells, atlas,
+/// Pass 1 and the axis lookup.
+const GRADE_UNIT: i32 = 5;
+
 const FRAGMENT: &str = r#"
 uniform sampler2D u_fg;
 uniform sampler2D u_bg;
@@ -1639,6 +1647,10 @@ uniform vec2 u_cell;
 uniform int u_atlas_shift;
 uniform int u_opaque;
 uniform int u_bg_used;
+// The theme's colors (see theme_grade.rs): off, or a table to look cells up in.
+uniform int u_grade_on;
+uniform vec3 u_paper;
+uniform highp sampler3D u_grade;
 out vec4 frag;
 void main() {
     // Cells are laid out from the top; GL window coordinates start at the bottom.
@@ -1666,7 +1678,13 @@ void main() {
         ivec2 s = ivec2(slot & ((1 << u_atlas_shift) - 1), slot >> u_atlas_shift);
         a = texelFetch(u_atlas, s * cs + local, 0).r;
     }
-    frag = vec4(fg.rgb * a + base * base_a * (1.0 - a), a + base_a * (1.0 - a));
+    vec3 ink = fg.rgb;
+    if (u_grade_on != 0) {
+        // Texel centers of a 32-wide table.
+        if (a > 0.0) ink = textureLod(u_grade, ink * 0.96875 + 0.015625, 0.0).rgb;
+        base = (flags & 1) != 0 ? textureLod(u_grade, base * 0.96875 + 0.015625, 0.0).rgb : u_paper;
+    }
+    frag = vec4(ink * a + base * base_a * (1.0 - a), a + base_a * (1.0 - a));
 }
 "#;
 
@@ -1784,6 +1802,7 @@ impl Pass1Target {
         gl::Uniform1i(uniform(composite_program, "u_bg"), 1);
         gl::Uniform1i(uniform(composite_program, "u_atlas"), 2);
         gl::Uniform1i(uniform(composite_program, "u_disk"), 3);
+        gl::Uniform1i(uniform(composite_program, "u_grade"), GRADE_UNIT);
         let mut fbo = 0;
         gl::GenFramebuffers(1, &mut fbo);
         let mut depth_rbo = 0;
@@ -2296,6 +2315,7 @@ impl GpuPipeline {
         gl::Uniform1i(loc("u_fg"), 0);
         gl::Uniform1i(loc("u_bg"), 1);
         gl::Uniform1i(loc("u_atlas"), 2);
+        gl::Uniform1i(loc("u_grade"), GRADE_UNIT);
         let mut vao = 0;
         gl::GenVertexArrays(1, &mut vao);
         let axis = if axis_requested {
@@ -2315,6 +2335,8 @@ impl GpuPipeline {
             axis,
             timer:None, timer_events:vec![],
             program,
+            grade: None,
+            grade_sent: Vec::new(),
             vao,
             fg_tex,
             bg_tex,
@@ -2525,6 +2547,48 @@ impl GpuPipeline {
         }
     }
 
+    /// Draw every cell's color as `table` maps it (see `theme_grade`).
+    ///
+    /// # Safety
+    /// The pipeline's context must be current.
+    pub unsafe fn set_grade(&mut self, table: &[u8]) {
+        let n = crate::theme_grade::SIZE as i32;
+        assert_eq!(table.len(), (n * n * n * 4) as usize);
+        let paper = [table[0], table[1], table[2]].map(|v| v as f32 / 255.);
+        let known = self.grade.map(|(tex, _)| tex);
+        let tex = known.unwrap_or_else(|| {
+            let mut tex = 0;
+            gl::GenTextures(1, &mut tex);
+            tex
+        });
+        gl::ActiveTexture(gl::TEXTURE0 + GRADE_UNIT as u32);
+        gl::BindTexture(gl::TEXTURE_3D, tex);
+        gl::PixelStorei(gl::UNPACK_ALIGNMENT, 1);
+        if known.is_none() {
+            for (key, value) in [(gl::TEXTURE_MIN_FILTER, gl::LINEAR), (gl::TEXTURE_MAG_FILTER, gl::LINEAR),
+                (gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE), (gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE), (gl::TEXTURE_WRAP_R, gl::CLAMP_TO_EDGE)] {
+                gl::TexParameteri(gl::TEXTURE_3D, key, value as i32);
+            }
+            gl::TexParameteri(gl::TEXTURE_3D, gl::TEXTURE_MAX_LEVEL, 0);
+            gl::TexImage3D(gl::TEXTURE_3D, 0, gl::RGBA8 as i32, n, n, n, 0, gl::RGBA, gl::UNSIGNED_BYTE, table.as_ptr() as *const c_void);
+        } else {
+            gl::TexSubImage3D(gl::TEXTURE_3D, 0, 0, 0, 0, n, n, n, gl::RGBA, gl::UNSIGNED_BYTE, table.as_ptr() as *const c_void);
+        }
+        gl::ActiveTexture(gl::TEXTURE0);
+        self.grade = Some((tex, paper));
+        self.grade_sent.clear();
+    }
+
+    /// Point `program`, which must be in use, at the theme's table. It stays
+    /// bound to its own unit from `set_grade` on.
+    unsafe fn send_grade(grade: Option<(u32, [f32; 3])>, sent: &mut Vec<u32>, program: u32) {
+        if let Some((_, paper)) = grade.filter(|_| !sent.contains(&program)) {
+            gl::Uniform1i(uniform(program, "u_grade_on"), 1);
+            gl::Uniform3f(uniform(program, "u_paper"), paper[0], paper[1], paper[2]);
+            sent.push(program);
+        }
+    }
+
     /// Record the currently bound framebuffer and viewport when the caller
     /// controls them directly (e.g. `wl_layer`), eliminating per-frame
     /// `glGetIntegerv` driver stalls. Pass `None` when drawing into an external
@@ -2691,6 +2755,7 @@ impl GpuPipeline {
             return;
         }
         gl::UseProgram(self.program);
+        Self::send_grade(self.grade, &mut self.grade_sent, self.program);
         let want_uniforms = ((grid.width, grid.height), (cols, rows), (grid.cell_w, grid.cell_h), grid.atlas_cols, opaque, bg_active);
         match self.cached_uniforms {
             Some(prev) if prev == want_uniforms => {}
@@ -3154,6 +3219,7 @@ impl GpuPipeline {
         }
         gl::BindVertexArray(self.vao);
         gl::UseProgram(pass1.composite_program);
+        Self::send_grade(self.grade, &mut self.grade_sent, pass1.composite_program);
         let want_c = ((grid.width, grid.height), (cols, rows), (grid.cell_w, grid.cell_h), grid.atlas_cols, opaque, bg_active);
         match pass1.c_cached {
             Some(prev) if prev == want_c => {}
@@ -3239,6 +3305,7 @@ impl Drop for GpuPipeline {
             gl::UseProgram(0);
         }
         if let Some(axis) = self.axis.as_mut() { axis.release_current(); }
+        if let Some((tex, _)) = self.grade { gl::DeleteTextures(1, &tex); }
         if let ProgState::Ready(p) = &mut self.pass1 { p.release(); }
         if let Some(m) = self.mesh.as_mut() { m.release(); }
         if let ProgState::Ready(h) = &mut self.horizon_prog { h.release(); }

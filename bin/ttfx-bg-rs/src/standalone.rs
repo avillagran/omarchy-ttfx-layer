@@ -140,6 +140,8 @@ pub struct Options {
     pub interactive_eye: bool,
     pub interactive_tunnel: bool,
     pub neon_scene: Option<crate::neon_scenes::Style>,
+    /// Carry the scenes' colors over to the Omarchy theme (interactive scenes).
+    pub theme_colors: bool,
     pub namespace: String,
     pub size: Option<(i32, i32, f64)>,
     pub resolution: i64,
@@ -211,6 +213,15 @@ pub fn parse(args: &[String]) -> Result<Options> {
         if value(args,"--effects").is_some() && effects != ["matrix"] { bail!("interactive Matrix only supports --effects matrix"); }
         effects=vec!["matrix".into()];
     }
+    // The setting reaches the renderer through the environment, so a source's
+    // `run` needs no new flag and keeps working with an older renderer.
+    let colors = value(args, "--colors").map(str::to_string)
+        .or_else(|| std::env::var("OMARCHY_AMBIENT_SETTING_COLORS").ok().filter(|v| !v.is_empty()));
+    let theme_colors = match colors.as_deref() {
+        None | Some("theme") => interactive_matrix || interactive_eye || interactive_tunnel,
+        Some("original") => false,
+        Some(other) => bail!("--colors must be theme or original, not {other}"),
+    };
     let rotate = match value(args, "--rotate") {
         Some(v) => Duration::from_secs(v.parse::<u64>().context("--rotate takes seconds")?.max(5)),
         None => Duration::from_secs(DEFAULT_ROTATE_SECS),
@@ -240,6 +251,7 @@ pub fn parse(args: &[String]) -> Result<Options> {
         interactive_eye,
         interactive_tunnel,
         neon_scene,
+        theme_colors,
         namespace: env_or("OMARCHY_BG_LIVE_NAMESPACE", value(args, "--namespace"))
             .unwrap_or_else(|| "omarchy-ttfx-layer".into()),
         size,
@@ -465,6 +477,7 @@ pub fn run(args: &[String]) -> Result<()> {
         cell_px,
         opaque: true,
         show_fps: false,
+        theme_colors: opts.theme_colors,
         gpu_scene: gpu_scene.clone(),
         fingerprint: Some(fingerprint.clone()),
         plane_channel: plane_channel.clone(),
@@ -735,6 +748,7 @@ mod tests {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "standalone::tests::fixed_config_policy_child", "--ignored", "--nocapture"])
                 .env("HOME", &root).env("OMARCHY_PATH", root.join("omarchy")).env("TTFX_CONFIG_FIXTURE", kind)
+                .env_remove("XDG_STATE_HOME").env_remove("XDG_CONFIG_HOME")
                 .env_remove("TTFX_BG_PRODUCER_LOG").env_remove("TTFX_ASM_TIMING")
                 .env_remove("TTFX_BG_PRESENTATION_LOG").status().unwrap();
             // Remove only our isolated fixture; the user's actual HOME is untouched.

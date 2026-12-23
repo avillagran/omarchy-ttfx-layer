@@ -382,6 +382,8 @@ pub struct LayerSpec {
     pub cell_px: f64,
     pub opaque: bool,
     pub show_fps: bool,
+    /// Draw the cells' colors as the Omarchy theme's, following it live.
+    pub theme_colors: bool,
     /// The producer's GPU Pass-1 scene link (`event-horizon`, `load-canyon`, `neon-avenue`).
     pub gpu_scene: Option<Arc<crate::gpu_scene::SceneLink>>,
     /// Optional non-zero 64-bit frame fingerprint written by the producer under
@@ -737,6 +739,7 @@ pub fn run(
     let counter_flag = crate::fps_governor::counter_flag();
     let mut show_fps = spec.show_fps;
     let mut counter_checked = std::time::Instant::now();
+    let mut theme_grade = spec.theme_colors.then(crate::theme_grade::ThemeGrade::new);
     let mut counter_buf: Vec<DirectCell> = Vec::new();
     let mut counter_key: Option<(String, (i32, i32), SurfaceScale)> = None;
     // The Pass-1 GPU scene of the frame consumed, and of the frame drawn.
@@ -904,6 +907,20 @@ pub fn run(
                         }
                         if compiled_any {
                             released_compiles = release_compiler_and_trim();
+                        }
+                    }
+                }
+
+                // A new theme recolors every cell, drawn again or not.
+                if let (Some(grade), Some(pipeline)) = (theme_grade.as_mut(), pipeline.as_mut()) {
+                    if !state.frame_pending {
+                        if let Some(table) = grade.update(std::time::Instant::now()) {
+                            unsafe { pipeline.set_grade(table) };
+                            cull.reveal = true;
+                            for old in history.drain(..).flatten() {
+                                tile_pool.push(old);
+                            }
+                            dirty = true;
                         }
                     }
                 }
